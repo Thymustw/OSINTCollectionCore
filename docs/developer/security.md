@@ -24,7 +24,7 @@ Phase 6a 之前 `crates/core-api/src/lib.rs` 有 `test_jwt()` / `test_app()` /
 
 ## JWT
 
-HS256（`jsonwebtoken` 11 + `rust_crypto`，不用 aws-lc／OpenSSL）。secret 來自 `auth.jwt_secret_ref`（預設 `env:JWT_SECRET`），至少 32 bytes。
+HS256（`jsonwebtoken` 12 + `rust_crypto`，不用 aws-lc／OpenSSL）。secret 來自 `auth.jwt_secret_ref`（預設 `env:JWT_SECRET`），至少 32 bytes。
 
 Claims：`sub`、`role`、`iss`、`iat`、`exp`、`jti`。
 

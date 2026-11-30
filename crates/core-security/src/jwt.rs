@@ -1,4 +1,4 @@
-//! JWT 簽發／驗證（HS256，jsonwebtoken 11 + rust_crypto）。
+//! JWT 簽發／驗證（HS256，jsonwebtoken 12 + rust_crypto）。
 
 use chrono::{Duration, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation};
@@ -44,9 +44,13 @@ impl JwtService {
                 message: "JWT secret 含非 ASCII 字元。請改用隨機 bytes／base64，避免之後 HTTP header 編碼失敗".into(),
             });
         }
+        // jsonwebtoken 12 起 from_secret 回 Result（只拒絕空 secret；上面已擋 < 32 bytes，實際走不到）。
+        let key_err = |err: jsonwebtoken::errors::Error| SecurityError::JwtEncode {
+            message: format!("JWT secret 無法建成 HMAC key：{err}"),
+        };
         Ok(Self {
-            encoding: EncodingKey::from_secret(secret),
-            decoding: DecodingKey::from_secret(secret),
+            encoding: EncodingKey::from_secret(secret).map_err(key_err)?,
+            decoding: DecodingKey::from_secret(secret).map_err(key_err)?,
             issuer: issuer.into(),
             ttl,
         })
