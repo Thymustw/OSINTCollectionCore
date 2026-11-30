@@ -192,6 +192,12 @@ cargo test -p chunk-embedder
 `tests/e2e.rs` 用一次性 DB（`TestDatabase`）、一次性 topic namespace（`TestTopics`）、一次性 index
 （`osint-chunks-e2e-<uuid>`，Drop 時刪除，含 panic），推論打真的 `osint-inference`（`127.0.0.1:18091`，或 `INFERENCE_URL`）：
 
+> ⚠️ embedder 對推論服務連不上是**無限退避**（正式行為）。測試裡那等於永遠卡住——2026-11-30 公開 repo CI
+> 沒起推論服務，兩個 e2e 各卡 5.5 小時直到 GitHub 6 小時上限。現在每個打真推論服務的測試先探 `/ready`
+> （不在就約 2 秒失敗並說要起哪個服務），整個測試再包 120 秒上限；CI 的 integration job 另外
+> `--profile app up osint-inference` 並設 `timeout-minutes: 45`。
+
+
 | 測試 | 驗什麼 |
 |---|---|
 | `embeds_chunks_shrinks_on_rechunk_and_clears_on_duplicate` | 寫入三段、欄位與 `collection_ids` 正確、collection filter 命中、簡體副本；重送冪等；重切成兩段時舊段被刪；文件標重複後向量清空；不存在的文件不報錯；缺 `document_id` 報錯 |
