@@ -225,6 +225,30 @@ curl -s -X POST $API/search/semantic \
 - **`score` 是 k-NN 分數**，不是全文搜尋的 BM25 分數，尺度不同，**不能和全文搜尋的分數比大小**
 - 這條路由需要 OpenSearch 的語意搜尋模型已部署。沒有部署的話只有這條路由回 `503`，全文搜尋不受影響
 
+### 段落檢索（預設）
+
+向量比對預設以**段落**為單位：每份文件切成約 300 token 的段落、各自有向量，查詢時找最像的段落，
+再依文件去重（每份文件取分數最高的那一段）。重點寫在長文後段時也找得到，而且回應會指出**是哪一段**：
+
+```json
+{
+  "hits": [
+    {
+      "document_id": "...",
+      "score": 0.95,
+      "title": "...",
+      "chunk": { "chunk_id": "...", "seq": 3, "text": "...", "score": 0.95 }
+    }
+  ],
+  "retrieval": "chunk"
+}
+```
+
+- 段落檢索不看 `language`，中英文都用同一個多語模型
+- 要回到整篇文件比對，請求加 `"retrieval": "document"`
+- 段落檢索需要推論服務（`osint-inference`）。服務不在或段落還沒建好時**不會失敗**，會自動改用整篇文件比對，
+  並在 `degraded_reason` 寫明原因（例如 `inference_unavailable`、`no_chunk_hits`）
+
 ---
 
 ## 混合搜尋
@@ -256,6 +280,7 @@ curl -s -X POST $API/search/hybrid \
 - `bm25_rank` 與 `vector_rank` 從 1 開始，沒有出現在該訊號裡就是 `null`（不是給一個很差的排名）
 - `fused_score` 是兩個訊號的 RRF 融合結果，**不能和 `POST /search` 的 `score` 比大小**
 - 兩條訊號任一沒接上就整條回 `503`，錯誤訊息會說明是哪一個
+- 語意那條訊號**預設仍以整篇文件比對**；請求加 `"retrieval": "chunk"` 才改用段落（實測在部分題組上混合搜尋改用段落反而變差，所以沒有預設開啟）
 
 ---
 

@@ -1444,11 +1444,17 @@ fn build_knn_body(query: &VectorSearch) -> Result<Value, StorageError> {
             .expect("json! 建的是 object")
             .insert("filter".into(), filter);
     }
-    Ok(json!({
+    let mut body = json!({
         "query": { "knn": { query.field.clone(): knn_inner } },
         "size": k,
         "track_total_hits": true,
-    }))
+    });
+    if let Some(includes) = &query.source_includes {
+        body.as_object_mut()
+            .expect("json! 建的是 object")
+            .insert("_source".into(), json!({ "includes": includes }));
+    }
+    Ok(body)
 }
 
 fn translate_filter(filter: &SearchFilter) -> Value {
@@ -1474,6 +1480,8 @@ fn translate_filter(filter: &SearchFilter) -> Value {
         SearchFilter::Missing { field } => {
             json!({ "bool": { "must_not": [{ "exists": { "field": field } }] } })
         }
+        // 空陣列的 terms 在 OpenSearch 本來就不命中任何文件，符合 trait 的「空 = 0 筆」。
+        SearchFilter::Terms { field, values } => json!({ "terms": { field: values } }),
     }
 }
 
@@ -2035,6 +2043,7 @@ mod tests {
             vector: vec![0.1, 0.2],
             k: 5,
             filters,
+            source_includes: None,
         }
     }
 
@@ -2055,6 +2064,40 @@ mod tests {
             Some(5)
         );
         assert_eq!(body.get("size").and_then(Value::as_u64), Some(5));
+        assert!(
+            body.get("_source").is_none(),
+            "source_includes 是 None 時要回整份 _source：deduplicator 靠它取向量重算 cosine"
+        );
+    }
+
+    #[test]
+    fn knn_source_includes_limits_returned_fields() {
+        let mut query = knn_query(Vec::new());
+        query.source_includes = Some(vec!["document_id".into(), "seq".into()]);
+        let body = build_knn_body(&query).unwrap();
+        assert_eq!(
+            body.pointer("/_source/includes"),
+            Some(&json!(["document_id", "seq"]))
+        );
+    }
+
+    #[test]
+    fn terms_filter_translates_to_terms_query() {
+        assert_eq!(
+            translate_filter(&SearchFilter::Terms {
+                field: "document_id".into(),
+                values: vec!["a".into(), "b".into()],
+            }),
+            json!({ "terms": { "document_id": ["a", "b"] } })
+        );
+        // 空陣列不能被省略成「不過濾」。
+        assert_eq!(
+            translate_filter(&SearchFilter::Terms {
+                field: "document_id".into(),
+                values: vec![],
+            }),
+            json!({ "terms": { "document_id": [] } })
+        );
     }
 
     #[test]

@@ -105,6 +105,7 @@ async fn pg_api() -> PgApi {
         search: None,
         semantic_search: None,
         hybrid_weights: core_config::HybridSearchSection::default(),
+        chunk_search: None,
         ready: ready_always(),
         backends: ReadyProbe::new(Vec::new()),
         queues: None,

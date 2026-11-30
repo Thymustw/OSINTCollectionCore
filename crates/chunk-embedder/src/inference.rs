@@ -37,6 +37,7 @@ struct Item {
 pub struct InferenceClient {
     http: reqwest::Client,
     url: String,
+    interactive: bool,
 }
 
 impl InferenceClient {
@@ -48,7 +49,16 @@ impl InferenceClient {
         Ok(Self {
             http,
             url: format!("{}/v1/embeddings", base_url.trim_end_matches('/')),
+            interactive: false,
         })
+    }
+
+    /// 標成互動請求（`X-Priority: interactive`）：推論服務另給一組名額、取模型時優先。
+    /// 只給搜尋查詢用；背景回填（chunk-embedder）**不要**設，否則會擠掉搜尋查詢的名額。
+    #[must_use]
+    pub fn interactive(mut self) -> Self {
+        self.interactive = true;
+        self
     }
 
     /// 回傳 (模型名稱, 每筆向量，順序與 `inputs` 相同)。
@@ -57,16 +67,14 @@ impl InferenceClient {
         inputs: &[String],
         dimensions: usize,
     ) -> Result<(String, Vec<Vec<f32>>), InferenceError> {
-        let resp = self
-            .http
-            .post(&self.url)
-            .json(&json!({ "input": inputs }))
-            .send()
-            .await
-            .map_err(|err| InferenceError::Retryable {
-                reason: format!("連線或逾時：{err}"),
-                retry_after: None,
-            })?;
+        let mut req = self.http.post(&self.url).json(&json!({ "input": inputs }));
+        if self.interactive {
+            req = req.header("X-Priority", "interactive");
+        }
+        let resp = req.send().await.map_err(|err| InferenceError::Retryable {
+            reason: format!("連線或逾時：{err}"),
+            retry_after: None,
+        })?;
         let status = resp.status();
         if status.as_u16() == 503 || status.is_server_error() || status.as_u16() == 429 {
             let retry_after = resp

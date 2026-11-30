@@ -32,12 +32,11 @@ use core_config::HybridSearchSection;
 use core_security::{Permission, Principal};
 use indexer::schema;
 use indexer::search::{self as indexer_search, DEFAULT_LIMIT, MAX_LIMIT, SearchRequest};
-use storage_core::{
-    EmbeddingKind, EmbeddingProvider, EmbeddingRequest, SearchHit, SearchStore, VectorSearch,
-};
+use storage_core::{SearchHit, SearchStore};
 
+use crate::chunk_search::{DegradeReason, MatchedChunk, Retrieval, Route, vector_leg};
 use crate::error::ApiError;
-use crate::semantic_search::{reject_empty_query, source_date, source_text, vector_field_for};
+use crate::semantic_search::{reject_empty_query, source_date, source_text};
 use crate::state::AppState;
 
 /// RRF 公式的 k。
@@ -64,6 +63,10 @@ pub struct HybridSearchRequest {
     /// 回幾筆。預設 20、上限 100（超過夾回去，不報錯）。
     #[serde(default)]
     pub limit: Option<u32>,
+    /// 向量訊號用段落（`"chunk"`）或文件（`"document"`）向量。省略＝`[search_chunks].enabled`。
+    /// BM25 那條不受影響。
+    #[serde(default)]
+    pub retrieval: Option<Retrieval>,
 }
 
 impl HybridSearchRequest {
@@ -84,12 +87,20 @@ pub struct HybridSearchHit {
     pub fused_score: f64,
     pub bm25_rank: Option<u32>,
     pub vector_rank: Option<u32>,
+    /// 向量訊號走段落路且這份文件有被段落命中時，分數最高的那一段。其他情況省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<MatchedChunk>,
 }
 
 /// hybrid 搜尋回應。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HybridSearchResponse {
     pub hits: Vec<HybridSearchHit>,
+    /// 向量訊號實際走的路（`chunk`／`document`）。
+    pub retrieval: Retrieval,
+    /// 要求段落路但降級成文件路的原因。沒降級時省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<&'static str>,
 }
 
 /// 兩條訊號各自要抓幾筆再融合。
@@ -234,6 +245,7 @@ fn to_hit(
     bm25_rank: Option<u32>,
     vector_rank: Option<u32>,
     source: Option<&Value>,
+    chunk: Option<MatchedChunk>,
 ) -> HybridSearchHit {
     HybridSearchHit {
         document_id: document_id.to_string(),
@@ -244,6 +256,7 @@ fn to_hit(
         fused_score,
         bm25_rank,
         vector_rank,
+        chunk,
     }
 }
 
@@ -259,9 +272,6 @@ pub async fn hybrid_search(
 
     let limit = request.effective_limit();
     let pool = candidate_pool_size(limit);
-    let language = request.language.as_deref();
-    let model_ref = semantic_state.embeddings.model_for(language);
-    let field = vector_field_for(&model_ref);
 
     // BM25 不帶 language 過濾：hybrid 的 language 只決定向量模型，不是「只搜這個語言的文件」。
     let bm25_request = SearchRequest {
@@ -278,27 +288,20 @@ pub async fn hybrid_search(
     )?;
 
     let started = Instant::now();
-    let embedded = semantic_state
-        .embeddings
-        .embed(&EmbeddingRequest {
-            text: request.query.clone(),
-            kind: EmbeddingKind::Query,
-            language: request.language.clone(),
-        })
-        .await?;
-
-    let (bm25_hits, vector_hits) = tokio::join!(
+    let (bm25_hits, vector_leg) = tokio::join!(
         search_state.store.search(bm25_query),
-        semantic_state.store.vector_search(VectorSearch {
-            index: semantic_state.index.clone(),
-            field: field.to_string(),
-            vector: embedded.vector,
-            k: pool,
-            filters: vec![],
-        }),
+        vector_leg(
+            &state,
+            semantic_state,
+            &request.query,
+            request.language.as_deref(),
+            request.retrieval,
+            Route::Hybrid,
+            pool,
+        ),
     );
     let bm25_hits = bm25_hits?;
-    let vector_hits = vector_hits?;
+    let vector_leg = vector_leg?;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     state.metrics.inc("osint_hybrid_search_requests_total", 1);
@@ -308,7 +311,7 @@ pub async fn hybrid_search(
     state.metrics.inc("osint_hybrid_search_latency_count", 1);
 
     let bm25_ids: Vec<String> = bm25_hits.hits.iter().map(|h| h.id.clone()).collect();
-    let vector_ids: Vec<String> = vector_hits.hits.iter().map(|h| h.id.clone()).collect();
+    let vector_ids: Vec<String> = vector_leg.hits.iter().map(|h| h.id.clone()).collect();
     let fused = fuse_ranks(
         &bm25_ids,
         &vector_ids,
@@ -316,9 +319,12 @@ pub async fn hybrid_search(
         state.hybrid_weights.vector_weight,
     );
 
+    // BM25 的 `_source` 優先：段落路回查不到文件投影時 source 是 null，不能蓋掉 BM25 那份。
     let mut sources: HashMap<String, &SearchHit> = HashMap::new();
-    for hit in bm25_hits.hits.iter().chain(vector_hits.hits.iter()) {
-        sources.entry(hit.id.clone()).or_insert(hit);
+    for hit in bm25_hits.hits.iter().chain(vector_leg.hits.iter()) {
+        if !hit.source.is_null() {
+            sources.entry(hit.id.clone()).or_insert(hit);
+        }
     }
 
     let hits = fused
@@ -326,11 +332,16 @@ pub async fn hybrid_search(
         .take(limit as usize)
         .map(|(id, score, bm25_rank, vector_rank)| {
             let source = sources.get(&id).map(|h| &h.source);
-            to_hit(&id, score, bm25_rank, vector_rank, source)
+            let chunk = vector_leg.chunks.get(&id).cloned();
+            to_hit(&id, score, bm25_rank, vector_rank, source, chunk)
         })
         .collect();
 
-    Ok(Json(HybridSearchResponse { hits }))
+    Ok(Json(HybridSearchResponse {
+        hits,
+        retrieval: vector_leg.retrieval,
+        degraded_reason: vector_leg.degraded_reason.map(DegradeReason::as_str),
+    }))
 }
 
 #[cfg(test)]
@@ -439,12 +450,14 @@ mod tests {
             query: "x".into(),
             language: None,
             limit: Some(9999),
+            retrieval: None,
         };
         assert_eq!(huge.effective_limit(), MAX_LIMIT);
         let default = HybridSearchRequest {
             query: "x".into(),
             language: None,
             limit: None,
+            retrieval: None,
         };
         assert_eq!(default.effective_limit(), DEFAULT_LIMIT);
     }

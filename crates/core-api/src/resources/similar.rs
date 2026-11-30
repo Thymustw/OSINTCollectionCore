@@ -136,6 +136,7 @@ pub async fn similar_objects(
             vector,
             k,
             filters: vec![],
+            source_includes: None,
         })
         .await?;
 

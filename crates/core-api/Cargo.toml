@@ -16,6 +16,8 @@ ai-gateway = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
+# 段落檢索（M3-1）的查詢推論 client 與 osint-chunks 欄位名，與寫入端共用同一份定義。
+chunk-embedder = { path = "../chunk-embedder" }
 chrono = { workspace = true }
 connector-sdk = { workspace = true }
 core-config = { workspace = true }

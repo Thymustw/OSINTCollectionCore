@@ -135,10 +135,10 @@ def test_overload_returns_503_with_retry_after(embedder):
     entered = threading.Event()
     real = embedder.embed
 
-    def slow(texts):
+    def slow(texts, interactive=False):
         entered.set()
         gate.wait(10)
-        return real(texts)
+        return real(texts, interactive)
 
     app = create_app(_settings(max_pending=1), embedder)
     with TestClient(app) as c:
@@ -160,7 +160,76 @@ def test_overload_returns_503_with_retry_after(embedder):
             embedder.embed = real
             gate.set()
         m = c.get("/metrics").text
-        assert 'osint_inference_requests_total{outcome="overloaded"}' in m
+        assert 'osint_inference_requests_total{outcome="overloaded",priority="background"}' in m
+
+
+def test_interactive_has_its_own_slots(embedder):
+    """背景名額全滿時，`X-Priority: interactive` 仍拿得到名額（2026-11-30 實測：沒有這條時
+    回填佔滿 4 個名額，搜尋查詢 10／10 被 503）。互動名額滿了也照樣 503，不會無限搶。"""
+    gate = threading.Event()
+    entered = threading.Event()
+    real = embedder.embed
+
+    def slow(texts, interactive=False):
+        if not interactive:
+            entered.set()
+            gate.wait(10)
+        return real(texts, interactive)
+
+    app = create_app(_settings(max_pending=1, max_interactive=1), embedder)
+    with TestClient(app) as c:
+        embedder.embed = slow
+        try:
+            results = {}
+            t = threading.Thread(
+                target=lambda: results.setdefault("bg", c.post("/v1/embeddings", json={"input": ["passage: a"]}))
+            )
+            t.start()
+            assert entered.wait(10), "背景請求沒有進到推論"
+            assert c.post("/v1/embeddings", json={"input": ["passage: b"]}).status_code == 503
+            r = c.post("/v1/embeddings", json={"input": ["query: c"]}, headers={"X-Priority": "interactive"})
+            assert r.status_code == 200, r.text
+            gate.set()
+            t.join(10)
+            assert results["bg"].status_code == 200
+        finally:
+            embedder.embed = real
+            gate.set()
+        m = c.get("/metrics").text
+        assert 'osint_inference_requests_total{outcome="ok",priority="interactive"}' in m
+
+
+def test_priority_lock_lets_interactive_cut_in():
+    """鎖被占用時，背景與互動都在等；釋放後互動先拿到，即使背景先來。"""
+    from app.model import PriorityLock
+
+    lock = PriorityLock()
+    order: list[str] = []
+    lock.acquire(False)  # 模擬背景正在跑某一段
+
+    def worker(name: str, interactive: bool, ready: threading.Event) -> None:
+        ready.set()
+        lock.acquire(interactive)
+        order.append(name)
+        lock.release()
+
+    bg_ready, ia_ready = threading.Event(), threading.Event()
+    bg = threading.Thread(target=worker, args=("background", False, bg_ready))
+    bg.start()
+    assert bg_ready.wait(5)
+    ia = threading.Thread(target=worker, args=("interactive", True, ia_ready))
+    ia.start()
+    assert ia_ready.wait(5)
+    # 等互動請求真的進入等待（計數器 > 0），再放鎖。
+    for _ in range(500):
+        if lock._interactive_waiting:
+            break
+        threading.Event().wait(0.01)
+    assert lock._interactive_waiting == 1
+    lock.release()
+    bg.join(5)
+    ia.join(5)
+    assert order == ["interactive", "background"], order
 
 
 def test_health_ready_metrics(client):

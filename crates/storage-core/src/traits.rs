@@ -1449,6 +1449,12 @@ pub struct VectorSearch {
     /// 與 knn 一起送的結構化過濾條件。adapter 必須真的排除不符合的文件，
     /// 不能先取 k 再事後過濾——最近鄰全不符合時結果會變空。
     pub filters: Vec<SearchFilter>,
+    /// 只回這些 `_source` 欄位。`None` 回整份 `_source`（含向量）。
+    ///
+    /// deduplicator Stage 5 要用 `_source` 裡的向量重算 cosine，所以預設不能改成精簡。
+    /// 段落檢索一次取 200 段，整份回傳會多搬 200 個 384 維向量，所以明確指定欄位。
+    #[serde(default)]
+    pub source_includes: Option<Vec<String>>,
 }
 
 /// 簡易全文查詢。語法細節留給 adapter，只給 conformance 與臨時查詢用。
@@ -1609,6 +1615,10 @@ pub enum SearchFilter {
     },
     /// `field` 必須不存在（或為 null）。搜尋結果排除 duplicate 用。
     Missing { field: String },
+    /// `field` 等於 `values` 其中之一（keyword 欄位）。段落檢索依 document id 回查文件用。
+    ///
+    /// `values` 空的代表「沒有任何值符合」，adapter 必須回 0 筆，不能當成「不過濾」。
+    Terms { field: String, values: Vec<String> },
 }
 
 /// 排序欄位。

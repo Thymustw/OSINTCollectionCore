@@ -274,6 +274,23 @@ recency_weight = 0.0
 source_score_weight = 0.0
 confidence_weight = 0.0
 
+# 段落向量檢索（ADR-016 階段 5 M3-1）。/search/semantic、/search/hybrid 的向量路改查段落：
+# 查詢加 "query: " 前綴送 osint-inference（e5，與段落向量同模型）→ osint-chunks kNN k 段
+# → 依文件去重取最好的一段。推論／kNN 失敗或 0 筆時退回文件向量（回應帶 degraded_reason）。
+# 請求可用 "retrieval": "document" | "chunk" 個別覆寫下面兩個預設。
+# 兩條路由預設不同，依 2026-11-30 評估（docs/developer/search-api.md「段落檢索」）：
+#   semantic：v0 R@5 0.77→0.83、MRR 0.715→0.797；OSINT R@10 0.50→0.61 → 預設走段落
+#   hybrid：OSINT 問句 R@5 0.47→0.39、關鍵字 R@5 0.61→0.53 → 預設維持文件向量
+[search_chunks]
+semantic_default = true
+hybrid_default = false
+# 必須與 [chunk_embedder].index 相同。
+index = "osint-chunks"
+inference_url = "http://127.0.0.1:18091"
+inference_timeout_ms = 3000
+# 1..=200。M2-4 評估用 200（kNN p50 30～34 ms、p95 93～104 ms）。
+k = 200
+
 # AI 輔助自動核准（ADR-012）。預設完全關閉：enabled = false 時，
 # resolver 行為與 ADR-012 之前完全一樣，所有候選維持 Pending。
 # 這是對 CLAUDE.md §5「AI output cannot directly override policy/identity

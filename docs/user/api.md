@@ -254,6 +254,47 @@ curl -s $API/search/semantic \
 沒接上 OpenSearch 或 ml-commons 模型未部署時，**只有這條路由**回 503，
 全文搜尋不受影響。viewer 即可。目前只查文件（`osint-documents`），不查實體。
 
+**段落檢索（語意搜尋預設開啟，M3-1）**：向量路預設改查**段落向量**（`osint-chunks`）。每份文件被切成約
+300 token 的段落各自有向量，查詢時取最像的 200 段、依文件去重（每份文件取分數最高那一段）。
+長文的重點在後段時也找得到，回應會告訴你**是哪一段**命中：
+
+```jsonc
+{
+  "hits": [
+    {
+      "document_id": "…",
+      "score": 0.95,                 // 命中段落的分數
+      "matched_section": "body",     // 意義不變（仍是文件層級的近似值）
+      "title": "…",
+      "chunk": {                     // 段落路才有
+        "chunk_id": "…",
+        "seq": 3,                    // 文件內第幾段（從 0 起）
+        "text": "Crazyhunter 此勒索軟體集團近期針對…",
+        "score": 0.95
+      }
+    }
+  ],
+  "model": "multilingual-e5-small-int8",
+  "model_version": "osint-inference",
+  "retrieval": "chunk",            // 實際走的路：chunk 或 document
+  "degraded_reason": null          // 要段落卻退回文件時才有值，見下表
+}
+```
+
+- 段落路**一律用多語 e5**，`language` 不影響它（`language` 只在文件路決定模型）。
+- 想要舊行為：請求帶 `"retrieval": "document"`；全站預設改 `[search_chunks].semantic_default = false`。
+- 段落路需要 `osint-inference` 服務。它不在、或段落還沒回填時**不會回 5xx**，改走文件向量並標明原因：
+
+| `degraded_reason` | 意思 | 怎麼處理 |
+|---|---|---|
+| `inference_unavailable` | osint-inference 連不上、逾時（預設 3 秒）或 5xx | 檢查 `osint-inference` 容器與 `/ready` |
+| `inference_rejected` | 查詢被推論服務拒絕（例如超過 512 token） | 縮短查詢 |
+| `chunk_search_failed` | `osint-chunks` 查詢失敗 | 看 osint-api log |
+| `no_chunk_hits` | 段落 index 沒有任何結果 | 段落還沒回填，見 `GET /api/v1/ops/chunks` |
+| `chunk_search_not_configured` | 請求要 `chunk` 但 API 沒有段落設定 | 檢查 `[search_chunks]` |
+
+評估集實測（同一批題目，文件路 vs 段落路）見 `docs/developer/search-api.md`「段落檢索」。
+
 **混合搜尋**用 `POST /search/hybrid`（SPEC_V0.2 §15）。同時跑 BM25 全文與
 語意 k-NN，再用 **RRF（Reciprocal Rank Fusion）** 融合排名，不是把兩種分數
 加權相加——尺度不同，硬加沒意義。公式是
@@ -286,6 +327,11 @@ curl -s $API/search/hybrid \
 
 `language` 只影響向量那條訊號要嵌入哪個模型（規則與語意搜尋相同），BM25
 那條跟語言無關。兩條訊號各自先抓 `limit × 3` 筆再融合、截斷到 `limit`。
+
+向量訊號**預設仍用文件向量**；請求帶 `"retrieval": "chunk"` 才改用段落（回應的 `retrieval`、
+`degraded_reason`、每筆的 `chunk` 與語意搜尋相同，只被 BM25 找到的文件沒有 `chunk`）。
+預設不開，是因為 2026-11-30 評估在 OSINT 題組上 hybrid 走段落反而變差（問句 R@5 0.47→0.39、
+關鍵字 R@5 0.61→0.53），細節見 `docs/developer/search-api.md`「段落檢索」。
 
 V0.2 **只有兩個訊號真的有算**：`[search_hybrid].bm25_weight` 與
 `vector_weight`（預設都是 1.0）。另外四個

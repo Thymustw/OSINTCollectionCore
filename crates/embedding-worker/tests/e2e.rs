@@ -177,6 +177,7 @@ async fn entities_index_mapping_accepts_knn_and_finds_neighbor() {
             vector: query,
             k: 1,
             filters: vec![],
+            source_includes: None,
         })
         .await
         .expect("k-NN 查詢");

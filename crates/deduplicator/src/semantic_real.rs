@@ -135,6 +135,7 @@ where
                 vector: vector.vector.clone(),
                 k: NEIGHBOR_K,
                 filters: vec![],
+                source_includes: None,
             })
             .await
         {

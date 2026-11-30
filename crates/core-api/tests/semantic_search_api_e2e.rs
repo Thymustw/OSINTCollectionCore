@@ -91,6 +91,7 @@ fn build_api(stack: &Stack, index: &str) -> TestApi {
         import: None,
         search: None,
         hybrid_weights: core_config::HybridSearchSection::default(),
+        chunk_search: None,
         semantic_search: Some(Arc::new(SemanticSearchState {
             store: OpenSearchStore::connect(&stack.url)
                 .expect("semantic search 自己的連線")

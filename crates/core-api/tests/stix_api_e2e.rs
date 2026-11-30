@@ -130,6 +130,7 @@ fn build_api(stack: &Stack, producer: Arc<EventProducer>) -> TestApi {
         search: None,
         semantic_search: None,
         hybrid_weights: core_config::HybridSearchSection::default(),
+        chunk_search: None,
         ready: ready_always(),
         backends: core_api::ReadyProbe::new(Vec::new()),
         queues: None,

@@ -11,6 +11,10 @@ compose 只綁 127.0.0.1。
 
 背壓：同時在等推論的請求數有上限（`INFERENCE_MAX_PENDING`）。滿了立刻回 503＋Retry-After，
 不排隊等——呼叫端（chunk-embedder）會退避。無限排隊會讓延遲無上限成長，而且呼叫端看不出來。
+
+優先序：帶 `X-Priority: interactive` 的請求（osint-api 的搜尋查詢）走另一組名額
+（`INFERENCE_MAX_INTERACTIVE`），不跟背景回填搶 `INFERENCE_MAX_PENDING`，取模型時也優先
+（見 `PriorityLock`）。2026-11-30 實測：沒有這條時，回填佔滿 4 個名額，搜尋查詢 10／10 被 503。
 """
 
 from __future__ import annotations
@@ -65,13 +69,17 @@ class Settings:
         # batch 32 比 batch 8 慢、RSS 多約 630 MB（實驗 5-2a）；上限 32 是硬界線，呼叫端建議送 8。
         self.max_batch = _env_int("INFERENCE_MAX_BATCH", 32, 1, 64)
         self.max_pending = _env_int("INFERENCE_MAX_PENDING", 4, 1, 64)
+        # 互動查詢（搜尋）專用名額：一次一句、約 30 ms，2 個就夠；也限制它能擠掉多少背景工作。
+        self.max_interactive = _env_int("INFERENCE_MAX_INTERACTIVE", 2, 1, 16)
         # 單筆字元上限：512 token 的中文約 500～700 字、英文約 2,000 字。8,000 字擋掉明顯不是段落的輸入，
         # 免得先花 CPU tokenize 一份 1 MB 的字串才發現超長。
         self.max_chars = _env_int("INFERENCE_MAX_CHARS", 8000, 100, 100_000)
 
 
 registry = CollectorRegistry()
-REQUESTS = Counter("osint_inference_requests_total", "embedding 請求", ["outcome"], registry=registry)
+REQUESTS = Counter(
+    "osint_inference_requests_total", "embedding 請求", ["outcome", "priority"], registry=registry
+)
 INPUTS = Counter("osint_inference_inputs_total", "向量化的輸入筆數", registry=registry)
 TOKENS = Counter("osint_inference_tokens_total", "向量化的 token 數（含特殊 token）", registry=registry)
 PENDING = Gauge("osint_inference_pending", "正在推論或等待推論的請求數", registry=registry)
@@ -102,6 +110,7 @@ def create_app(settings: Settings | None = None, embedder: Embedder | None = Non
             s.model_name,
         )
         state["slots"] = asyncio.Semaphore(s.max_pending)
+        state["interactive_slots"] = asyncio.Semaphore(s.max_interactive)
         yield
 
     app = FastAPI(title="osint-inference", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -124,24 +133,26 @@ def create_app(settings: Settings | None = None, embedder: Embedder | None = Non
     async def embeddings(body: EmbeddingsRequest, request: Request):
         s: Settings = state["settings"]
         emb: Embedder = state["embedder"]
+        interactive = request.headers.get("x-priority", "").lower() == "interactive"
+        priority = "interactive" if interactive else "background"
         texts = [body.input] if isinstance(body.input, str) else body.input
         if not texts:
-            REQUESTS.labels("bad_request").inc()
+            REQUESTS.labels("bad_request", priority).inc()
             raise HTTPException(400, "input 不可為空陣列")
         if len(texts) > s.max_batch:
-            REQUESTS.labels("bad_request").inc()
+            REQUESTS.labels("bad_request", priority).inc()
             raise HTTPException(400, f"一次最多 {s.max_batch} 筆，收到 {len(texts)} 筆；請分批送")
         for i, t in enumerate(texts):
             if len(t) > s.max_chars:
-                REQUESTS.labels("bad_request").inc()
+                REQUESTS.labels("bad_request", priority).inc()
                 raise HTTPException(400, f"input[{i}] 有 {len(t)} 字元，超過 {s.max_chars}；請先切段")
         if body.model not in (None, emb.model_name):
-            REQUESTS.labels("bad_request").inc()
+            REQUESTS.labels("bad_request", priority).inc()
             raise HTTPException(400, f"本服務只提供 {emb.model_name}，收到 model={body.model}")
 
-        slots: asyncio.Semaphore = state["slots"]
+        slots: asyncio.Semaphore = state["interactive_slots" if interactive else "slots"]
         if slots.locked():
-            REQUESTS.labels("overloaded").inc()
+            REQUESTS.labels("overloaded", priority).inc()
             return JSONResponse(
                 {"error": {"message": "推論佇列已滿，請退避後重試", "type": "overloaded"}},
                 status_code=503,
@@ -152,14 +163,14 @@ def create_app(settings: Settings | None = None, embedder: Embedder | None = Non
             started = time.perf_counter()
             try:
                 # ORT 會釋放 GIL；丟到執行緒池，event loop 才能繼續回 /health 與 503。
-                vectors, tokens = await asyncio.to_thread(emb.embed, texts)
+                vectors, tokens = await asyncio.to_thread(emb.embed, texts, interactive)
             except InputTooLong as err:
-                REQUESTS.labels("too_long").inc()
+                REQUESTS.labels("too_long", priority).inc()
                 raise HTTPException(400, str(err)) from err
             finally:
                 PENDING.dec()
             LATENCY.observe(time.perf_counter() - started)
-        REQUESTS.labels("ok").inc()
+        REQUESTS.labels("ok", priority).inc()
         INPUTS.inc(len(texts))
         TOKENS.inc(tokens)
         return {

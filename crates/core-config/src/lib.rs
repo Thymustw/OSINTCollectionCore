@@ -52,6 +52,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub search_hybrid: HybridSearchSection,
     #[serde(default)]
+    pub search_chunks: ChunkSearchSection,
+    #[serde(default)]
     pub auto_approval: AutoApprovalSection,
     #[serde(default)]
     pub ai_gateway: AiGatewaySection,
@@ -867,6 +869,64 @@ impl Default for HybridSearchSection {
     }
 }
 
+/// 段落向量檢索（ADR-016 階段 5 M3-1）：`/search/semantic`、`/search/hybrid` 的向量路
+/// 改查 `osint-chunks`，依文件去重取最好的一段。
+///
+/// 查詢向量由 osint-inference 算（`query: ` 前綴、e5，與段落向量同一個模型），
+/// 不是 ml-commons。推論或段落 kNN 失敗、或段落 index 沒有結果時退回文件向量，
+/// 回應帶 `degraded_reason`，不回 5xx。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChunkSearchSection {
+    /// 請求沒帶 `retrieval` 時 `/search/semantic` 是否走段落。預設 true：
+    /// 2026-11-30 評估 v0 R@5 0.77→0.83、MRR 0.715→0.797；OSINT R@10 0.50→0.61、R@5／MRR 持平。
+    pub semantic_default: bool,
+    /// 請求沒帶 `retrieval` 時 `/search/hybrid` 的向量訊號是否走段落。預設 **false**：
+    /// 同日評估 OSINT 變差（問句 R@5 0.47→0.39；關鍵字 R@5 0.61→0.53、MRR 0.460→0.428），
+    /// v0 關鍵字 MRR 也降（0.835→0.815）。請求仍可帶 `"retrieval": "chunk"`。
+    pub hybrid_default: bool,
+    /// 必須與 `[chunk_embedder].index` 相同，否則查的是空 index（一律降級）。
+    pub index: String,
+    /// osint-inference 的 base URL（不含 `/v1/embeddings`）。
+    pub inference_url: String,
+    /// 查詢向量推論逾時。逾時就降級，不要讓使用者等完 chunk-embedder 那種 60 秒。
+    pub inference_timeout_ms: u64,
+    /// 段落 kNN 取幾段再依文件去重。M2-4 評估用 200；上限是 OpenSearch adapter 的 200。
+    pub k: u32,
+}
+
+impl Default for ChunkSearchSection {
+    fn default() -> Self {
+        Self {
+            semantic_default: true,
+            hybrid_default: false,
+            index: "osint-chunks".into(),
+            inference_url: "http://127.0.0.1:18091".into(),
+            inference_timeout_ms: 3000,
+            k: 200,
+        }
+    }
+}
+
+impl ChunkSearchSection {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.k == 0 || self.k > 200 {
+            return Err(format!(
+                "[search_chunks].k 必須在 1..=200（目前是 {}）。OpenSearch adapter 會把 k 夾在 200，\
+                 設更大只會讓去重後的文件數比預期少而不報錯",
+                self.k
+            ));
+        }
+        if self.inference_timeout_ms == 0 {
+            return Err(
+                "[search_chunks].inference_timeout_ms 必須 > 0。要關掉段落路請設 semantic_default／hybrid_default = false"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// AI 輔助自動核准（ADR-012）。**預設完全關閉**——`enabled = false` 時，
 /// 這個 section 的其他欄位都不會被讀取，resolver 行為跟 ADR-012 之前完全一樣。
 ///
@@ -1494,6 +1554,8 @@ pub enum ConfigError {
     InvalidAiGateway(String),
     #[error("{0}")]
     InvalidEventOutbox(String),
+    #[error("{0}")]
+    InvalidChunkSearch(String),
 }
 
 impl AppConfig {
@@ -1548,6 +1610,10 @@ impl AppConfig {
             .event_outbox
             .validate()
             .map_err(ConfigError::InvalidEventOutbox)?;
+        parsed
+            .search_chunks
+            .validate()
+            .map_err(ConfigError::InvalidChunkSearch)?;
         Ok(parsed)
     }
 }
@@ -1698,6 +1764,11 @@ mod tests {
         assert_eq!(cfg.search_hybrid.recency_weight, 0.0);
         assert_eq!(cfg.search_hybrid.source_score_weight, 0.0);
         assert_eq!(cfg.search_hybrid.confidence_weight, 0.0);
+        assert_eq!(cfg.search_chunks, ChunkSearchSection::default());
+        assert_eq!(
+            cfg.search_chunks.index, cfg.chunk_embedder.index,
+            "段落檢索與 chunk-embedder 必須是同一個 index"
+        );
         assert!(!cfg.auto_approval.enabled);
         assert_eq!(cfg.auto_approval.auto_confirm_score, 0.95);
         assert_eq!(cfg.auto_approval.llm_review_score, 0.70);

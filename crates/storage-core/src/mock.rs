@@ -927,6 +927,9 @@ fn match_filters(source: &Value, filters: &[SearchFilter]) -> bool {
     filters.iter().all(|f| match f {
         SearchFilter::Term { field, value } => field_equals(source, field, value),
         SearchFilter::Missing { field } => source.get(field).is_none_or(Value::is_null),
+        SearchFilter::Terms { field, values } => {
+            values.iter().any(|v| field_equals(source, field, v))
+        }
         SearchFilter::DateRange { field, from, to } => {
             let Some(raw) = source.get(field).and_then(Value::as_str) else {
                 return false;
@@ -1959,6 +1962,7 @@ mod tests {
                 vector: vec![1.0, 0.0, 0.0],
                 k: 1,
                 filters: vec![],
+                source_includes: None,
             })
             .await
             .unwrap();

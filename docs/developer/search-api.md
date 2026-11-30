@@ -251,6 +251,65 @@ indexer 從沒跑過時 OpenSearch 會回 404。那不是伺服器錯誤，而�
 | `osint_semantic_search_latency_ms_sum` / `_count` | 語意搜尋延遲（含 ml-commons 推論）。**獨立計**，不灌進上面的 BM25 histogram |
 | `osint_hybrid_search_requests_total` | hybrid 搜尋請求數（`POST /search/hybrid`） |
 | `osint_hybrid_search_latency_ms_sum` / `_count` | hybrid 延遲（BM25 + embed + k-NN，並行）。獨立計 |
+| `osint_chunk_search_requests_total` | 要求走段落路的次數（semantic 與 hybrid 合計） |
+| `osint_chunk_search_inference_ms_sum` / `_count` | 段落路查詢向量的推論耗時（osint-inference） |
+| `osint_chunk_search_degraded_total` | 段落路降級成文件路的次數；`osint_chunk_search_degraded_<原因>_total` 依原因分 |
+
+## 段落檢索（M3-1，2026-11-30）
+
+`/search/semantic` 與 `/search/hybrid` 的向量路可以改查段落向量（`osint-chunks`，ADR-016 階段 5）。
+實作在 `crates/core-api/src/chunk_search.rs`，設定是 `[search_chunks]`。
+
+1. 查詢加 `query: ` 前綴送 osint-inference（`X-Priority: interactive`，見 `services/inference/README.md`
+   「互動查詢優先」）。段落路**一律 e5**，`language` 不影響它。
+2. `osint-chunks` kNN 取 `k`（預設 200）段，只取 `chunk_id`／`document_id`／`seq`／`text`
+   （`VectorSearch.source_includes`，不搬 200 個 384 維向量回來）。
+3. 依文件去重：每份文件取分數最高那一段，文件排名＝那一段的排名。
+4. 用 `SearchFilter::Terms` 一次回查 `osint-documents` 補標題、來源、時間。
+
+**API 相容性**（`API_COMPATIBILITY.md` §2）：只**新增**欄位——請求的 `retrieval`、回應的 `retrieval`／
+`degraded_reason`、每筆的 `chunk`。既有欄位意義不變：`matched_section` 仍是文件層級的近似值；
+`model` 是實際算查詢向量的模型（段落路是推論服務回報的名稱）；段落路的 `model_version` 是
+`"osint-inference"`（推論服務不回版本號，模型檔由服務啟動時驗 sha256 釘住）。
+
+**降級，不回 5xx**：推論連不上／逾時（`inference_timeout_ms`，預設 3000）→ `inference_unavailable`；
+推論拒絕（超過 512 token）→ `inference_rejected`；段落 kNN 失敗 → `chunk_search_failed`；段落 0 筆 →
+`no_chunk_hits`；請求要段落但沒有設定 → `chunk_search_not_configured`。降級後走原本的文件向量；
+文件向量本身失敗照舊回錯。
+
+**k=200 段去重後只剩 43～97 份文件**（2026-11-30 OSINT 前 12 題實測）。semantic `limit` ≤ 100 時通常夠；
+hybrid 要 `limit×3` 的候選池（limit 50 → 150 份），段落路給不滿。
+
+### 評估（2026-11-30，同一批題目、同一個 API，只切換 `retrieval`）
+
+`eval/run_eval.py --set v0|osint --retrieval document|chunk`。四次跑分 semantic 的實際走向與宣告一致
+（`semantic_retrieval_counts` 全為 chunk 或全為 document），**0 次降級**。
+
+| 題組 | 路由 | 文件路 R@5 / R@10 / MRR | 段落路 R@5 / R@10 / MRR | 逐題（較好／較差／相同） |
+|---|---|---|---|---|
+| v0（70 可回答） | semantic | 0.77 / 0.80 / 0.715 | **0.83 / 0.84 / 0.797** | — |
+| v0 | hybrid（問句） | 0.77 / 0.80 / 0.715 | **0.83 / 0.84 / 0.797** | — |
+| v0 | hybrid_kw（關鍵字） | 0.87 / 0.91 / 0.835 | 0.90 / 0.93 / **0.815** | 5／11／68 |
+| OSINT（38 可回答） | semantic | 0.45 / 0.50 / 0.354 | 0.47 / **0.61** / 0.351 | 12／8／27 |
+| OSINT | hybrid（問句） | 0.47 / 0.53 / 0.335 | **0.39** / 0.61 / 0.325 | — |
+| OSINT | hybrid_kw（關鍵字） | 0.61 / 0.71 / 0.460 | **0.53 / 0.68 / 0.428** | 6／12／29 |
+
+v0 semantic 的段落路與 M2-4 直接打 OpenSearch 的 `chunk_knn`（0.83 / 0.86 / 0.799）幾乎相同；
+差異來自 M2-4 在 kNN 內用評估範圍的 document id 過濾，API 不過濾。
+
+**hybrid 變差的原因（已排除一個假設）**：我原本推測是段落路候選文件數不足（見上），讓 RRF 少了向量那邊的
+候選。實測 top10 裡帶 `bm25_rank` 的比例兩條路幾乎相同（OSINT hybrid_kw 0.773 vs 0.767），**這個推測不成立**。
+逐題看變差的題目：正確文件的 BM25 名次兩條路**完全一樣**，是段落路給它的向量名次較低，被其他 BM25 文件超過。
+變差的多是 1～3 個詞的關鍵字查詢——短關鍵字對 300 token 段落的向量比對，推測不如對整篇文件向量（未驗證）。
+
+**測試**：純邏輯（去重、預設判斷、降級字串）在 `chunk_search.rs` 單元測試。對真實 OpenSearch＋osint-inference 的
+`crates/core-api/tests/chunk_search_api_e2e.rs` 標 `#[ignore]`（`SemanticSearchState` 建立時要 ml-commons 兩個模型
+DEPLOYED，CI 沒有）；改到這裡要在本機跑 `cargo nextest run -p core-api --run-ignored only`。它涵蓋：命中段落正確、
+同文件只出現一次、metadata 補回、hybrid 帶 chunk、`retrieval` 覆寫、推論不在時 200＋`inference_unavailable`、
+段落 index 不存在時 `no_chunk_hits`。改壞去重邏輯（保留最後一段而非第一段）時這支與單元測試都會紅（2026-11-30 實測）。
+
+**因此預設值分路由**：`semantic_default = true`、`hybrid_default = false`。hybrid 走段落要請求帶
+`"retrieval": "chunk"`。題數小（OSINT 可回答 38 題，單題 2.6 個百分點），結論只在這兩個題組上成立。
 
 ## 相關文件
 

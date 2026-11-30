@@ -180,6 +180,7 @@ async fn run_cases(store: &OpenSearchStore, index: &str) -> Result<(), String> {
             vector: vec4(1.0),
             k: 3,
             filters: Vec::new(),
+            source_includes: None,
         })
         .await
         .map_err(|err| format!("vector_search 排序：{err}"))?;
@@ -252,6 +253,7 @@ async fn run_cases(store: &OpenSearchStore, index: &str) -> Result<(), String> {
                 field: "kind".into(),
                 value: "report".into(),
             }],
+            source_includes: None,
         })
         .await
         .map_err(|err| format!("vector_search filter：{err}"))?;
@@ -293,6 +295,7 @@ async fn run_cases(store: &OpenSearchStore, index: &str) -> Result<(), String> {
                 field: "kind".into(),
                 value: "report".into(),
             }],
+            source_includes: None,
         })
         .await
         .map_err(|err| format!("vector_search filter k=5：{err}"))?;

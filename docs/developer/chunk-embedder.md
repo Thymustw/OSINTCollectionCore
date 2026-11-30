@@ -10,7 +10,9 @@ document.chunked ──▶ osint-chunk-embedder ──▶ 重讀 document_chunks
 這個服務只負責「讀段落 → 送推論 → 寫 index → 清掉過期向量」。推論服務的行為（逐筆推論、503 規則、
 一致性門檻）見 `services/inference/README.md`。
 
-**檢索 API 目前還沒有查 `osint-chunks`**——那是 M3 的事。現在寫進去的向量只有對帳（`GET /api/v1/ops/chunks`）會讀。
+**檢索 API 會查 `osint-chunks`**（M3-1，2026-11-30）：`/search/semantic` 預設、`/search/hybrid` 要請求帶
+`"retrieval": "chunk"`。查詢端見 `docs/developer/search-api.md`「段落檢索」。另外對帳（`GET /api/v1/ops/chunks`）也讀它。
+所以 `--rebuild --drop` 期間段落 index 是空的，搜尋會降級為 `no_chunk_hits`（改用文件向量，不會失敗）。
 
 ## 事件內容不可信，只取 `document_id`
 
@@ -228,4 +230,3 @@ cargo test -p chunk-embedder
 
 ## 還沒做
 
-- 檢索 API 查 `osint-chunks`（M3）。

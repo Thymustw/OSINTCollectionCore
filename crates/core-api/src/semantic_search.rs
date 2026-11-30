@@ -39,12 +39,10 @@ use serde_json::Value;
 use core_security::{Permission, Principal};
 use indexer::schema;
 use indexer::search::{DEFAULT_LIMIT, MAX_LIMIT};
-use storage_core::{
-    EmbeddingKind, EmbeddingModelRef, EmbeddingProvider, EmbeddingRequest, SearchHit, SearchStore,
-    VectorSearch,
-};
+use storage_core::{EmbeddingModelRef, SearchHit};
 use storage_opensearch::MINILM_MODEL_NAME;
 
+use crate::chunk_search::{DegradeReason, MatchedChunk, Retrieval, Route, vector_leg};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -61,6 +59,9 @@ pub struct SemanticSearchRequest {
     /// 回幾筆。預設 20、上限 100（超過夾回去，不報錯），與全文搜尋同一套。
     #[serde(default)]
     pub limit: Option<u32>,
+    /// 向量路：`"chunk"`（段落向量）或 `"document"`（文件向量）。省略＝`[search_chunks].enabled`。
+    #[serde(default)]
+    pub retrieval: Option<Retrieval>,
 }
 
 impl SemanticSearchRequest {
@@ -83,6 +84,9 @@ pub struct SemanticSearchHit {
     pub title: Option<String>,
     pub source_id: Option<String>,
     pub published_at: Option<DateTime<Utc>>,
+    /// 段落路時，這份文件分數最高的那一段。文件路時省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<MatchedChunk>,
 }
 
 /// 語意搜尋回應。`model`／`model_version` 在頂層：一次查詢只用一個模型。
@@ -91,6 +95,11 @@ pub struct SemanticSearchResponse {
     pub hits: Vec<SemanticSearchHit>,
     pub model: String,
     pub model_version: String,
+    /// 實際走的向量路（`chunk`／`document`）。
+    pub retrieval: Retrieval,
+    /// 要求段落路但降級成文件路的原因（見 `chunk_search` 模組說明）。沒降級時省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<&'static str>,
 }
 
 pub(crate) fn semantic_or_unavailable(
@@ -144,7 +153,7 @@ fn matched_section(source: &Value) -> Option<&'static str> {
     }
 }
 
-fn to_hit(hit: &SearchHit) -> SemanticSearchHit {
+fn to_hit(hit: &SearchHit, chunk: Option<MatchedChunk>) -> SemanticSearchHit {
     let source = &hit.source;
     SemanticSearchHit {
         document_id: hit.id.clone(),
@@ -154,6 +163,7 @@ fn to_hit(hit: &SearchHit) -> SemanticSearchHit {
         title: text(source, schema::F_TITLE),
         source_id: text(source, schema::F_SOURCE_ID),
         published_at: date(source, schema::F_PUBLISHED_AT),
+        chunk,
     }
 }
 
@@ -221,30 +231,19 @@ pub async fn semantic_search(
     reject_empty_query(&request.query)?;
     let search_state = semantic_or_unavailable(&state)?;
 
-    let language = request.language.as_deref();
-    let model_ref = search_state.embeddings.model_for(language);
-    let field = vector_field_for(&model_ref);
     let limit = request.effective_limit();
 
     let started = Instant::now();
-    let embedded = search_state
-        .embeddings
-        .embed(&EmbeddingRequest {
-            text: request.query.clone(),
-            kind: EmbeddingKind::Query,
-            language: request.language.clone(),
-        })
-        .await?;
-    let hits = search_state
-        .store
-        .vector_search(VectorSearch {
-            index: search_state.index.clone(),
-            field: field.to_string(),
-            vector: embedded.vector,
-            k: limit,
-            filters: vec![],
-        })
-        .await?;
+    let mut leg = vector_leg(
+        &state,
+        search_state,
+        &request.query,
+        request.language.as_deref(),
+        request.retrieval,
+        Route::Semantic,
+        limit,
+    )
+    .await?;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     // 延遲獨立計，不要灌進 `observe_search_latency_ms`：那是 BM25 全文搜尋的
     // histogram。語意搜尋含一次 ml-commons 推論，尺度完全不同，混在一起會讓
@@ -255,10 +254,17 @@ pub async fn semantic_search(
         .inc("osint_semantic_search_latency_ms_sum", elapsed_ms);
     state.metrics.inc("osint_semantic_search_latency_count", 1);
 
+    let hits = leg
+        .hits
+        .iter()
+        .map(|hit| to_hit(hit, leg.chunks.remove(&hit.id)))
+        .collect();
     Ok(Json(SemanticSearchResponse {
-        hits: hits.hits.iter().map(to_hit).collect(),
-        model: embedded.model,
-        model_version: embedded.model_version,
+        hits,
+        model: leg.model,
+        model_version: leg.model_version,
+        retrieval: leg.retrieval,
+        degraded_reason: leg.degraded_reason.map(DegradeReason::as_str),
     }))
 }
 
@@ -266,6 +272,7 @@ pub async fn semantic_search(
 mod tests {
     use super::*;
     use serde_json::json;
+    use storage_core::EmbeddingProvider;
     use storage_core::mock::{MOCK_E5_MODEL, MOCK_MINILM_MODEL, MockEmbeddingProvider};
 
     fn hit(id: &str, source: Value) -> SearchHit {
@@ -349,13 +356,16 @@ mod tests {
 
     #[test]
     fn matched_section_prefers_body_when_present() {
-        let body = to_hit(&hit(
-            "doc-1",
-            json!({
-                "title": "標題",
-                "body": "內文",
-            }),
-        ));
+        let body = to_hit(
+            &hit(
+                "doc-1",
+                json!({
+                    "title": "標題",
+                    "body": "內文",
+                }),
+            ),
+            None,
+        );
         assert_eq!(
             body.matched_section,
             Some("body"),
@@ -365,35 +375,41 @@ mod tests {
 
     #[test]
     fn matched_section_is_title_when_body_missing() {
-        let body = to_hit(&hit("doc-1", json!({ "title": "只有標題" })));
+        let body = to_hit(&hit("doc-1", json!({ "title": "只有標題" })), None);
         assert_eq!(body.matched_section, Some("title"));
     }
 
     #[test]
     fn matched_section_is_title_when_body_is_blank() {
-        let body = to_hit(&hit("doc-1", json!({ "title": "標題", "body": "   " })));
+        let body = to_hit(
+            &hit("doc-1", json!({ "title": "標題", "body": "   " })),
+            None,
+        );
         assert_eq!(body.matched_section, Some("title"));
     }
 
     #[test]
     fn matched_section_is_none_when_both_missing() {
-        let body = to_hit(&hit("doc-1", json!({})));
+        let body = to_hit(&hit("doc-1", json!({})), None);
         assert!(body.matched_section.is_none());
         assert!(body.title.is_none());
     }
 
     #[test]
     fn hit_body_pulls_fields_from_source() {
-        let body = to_hit(&hit(
-            "doc-from-id",
-            json!({
-                "title": "LockBit 報告",
-                "object_type": "advisory",
-                "source_id": "22222222-2222-7222-8222-222222222222",
-                "published_at": "2026-09-10T12:00:00Z",
-                "body": "內文",
-            }),
-        ));
+        let body = to_hit(
+            &hit(
+                "doc-from-id",
+                json!({
+                    "title": "LockBit 報告",
+                    "object_type": "advisory",
+                    "source_id": "22222222-2222-7222-8222-222222222222",
+                    "published_at": "2026-09-10T12:00:00Z",
+                    "body": "內文",
+                }),
+            ),
+            None,
+        );
         assert_eq!(body.document_id, "doc-from-id");
         assert_eq!(body.title.as_deref(), Some("LockBit 報告"));
         assert_eq!(body.object_type.as_deref(), Some("advisory"));
@@ -415,18 +431,21 @@ mod tests {
             query: "x".into(),
             language: None,
             limit: Some(9999),
+            retrieval: None,
         };
         assert_eq!(huge.effective_limit(), MAX_LIMIT);
         let tiny = SemanticSearchRequest {
             query: "x".into(),
             language: None,
             limit: Some(0),
+            retrieval: None,
         };
         assert_eq!(tiny.effective_limit(), 1);
         let default = SemanticSearchRequest {
             query: "x".into(),
             language: None,
             limit: None,
+            retrieval: None,
         };
         assert_eq!(default.effective_limit(), DEFAULT_LIMIT);
     }

@@ -205,6 +205,9 @@ pub struct AppState {
     /// `POST /api/v1/search/semantic` 與 `GET /objects/{id}/similar` 回 503；
     /// 全文搜尋不受影響。hybrid 另外還要 [`AppState::search`]。
     pub semantic_search: Option<SharedSemanticSearchState>,
+    /// 段落向量檢索（M3-1）。`None` 代表沒有段落路：semantic／hybrid 照舊走文件向量；
+    /// 請求明確要 `retrieval: "chunk"` 時降級並回 `chunk_search_not_configured`。
+    pub chunk_search: Option<Arc<crate::chunk_search::ChunkSearchState>>,
     /// hybrid 的 RRF 權重。永遠有值（`HybridSearchSection` 有 `Default`），
     /// 不是 `Option`。V0.2 只有 `bm25_weight`／`vector_weight` 真的有算。
     pub hybrid_weights: HybridSearchSection,

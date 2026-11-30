@@ -116,6 +116,7 @@ fn build_api_with_store(
             index: index.to_string(),
         })),
         hybrid_weights: core_config::HybridSearchSection::default(),
+        chunk_search: None,
         ready: ready_always(),
         backends: core_api::ReadyProbe::new(Vec::new()),
         queues: None,
@@ -282,10 +283,14 @@ async fn run_hybrid_case(stack: &Stack, index: &str) -> Result<(), String> {
     .await;
 
     let api = build_api(stack, index);
+    // 多詞查詢在 BM25 預設是 AND（docs/user/search.md）。原本用
+    // "ransomware campaign against hospitals"，沒有任何一份文件四個詞都有，BM25 恆為 0 筆、
+    // both-signals 拿不到 bm25_rank（2026-11-30 發現；這個測試標 #[ignore]，CI 不跑所以一直沒人看到）。
+    // 用 OR 讓 BM25 命中兩份標題含 ransomware 的文件，向量仍以整句判斷。
     let (status, body) = post_hybrid(
         &api,
         json!({
-            "query": "ransomware campaign against hospitals",
+            "query": "ransomware OR hospitals",
             "language": "en",
             "limit": 10
         }),

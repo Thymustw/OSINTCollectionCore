@@ -5626,6 +5626,41 @@ pub async fn assert_structured_search<S: SearchStore>(
         });
     }
 
+    // 2b) terms：命中其中任一值；空陣列必須是 0 筆，不是「不過濾」。
+    let terms_two = store
+        .search(base(
+            None,
+            vec![SearchFilter::Terms {
+                field: "doc_id".into(),
+                values: vec![format!("{token}-0"), format!("{token}-2")],
+            }],
+        ))
+        .await?;
+    if terms_two.total != 2 {
+        return Err(StorageError::Unknown {
+            backend: "search",
+            message: format!("terms 兩個 id 預期 2 筆，實際 {}", terms_two.total),
+        });
+    }
+    let terms_empty = store
+        .search(base(
+            None,
+            vec![SearchFilter::Terms {
+                field: "doc_id".into(),
+                values: Vec::new(),
+            }],
+        ))
+        .await?;
+    if terms_empty.total != 0 {
+        return Err(StorageError::Unknown {
+            backend: "search",
+            message: format!(
+                "terms 空陣列預期 0 筆，實際 {}——空陣列被當成不過濾",
+                terms_empty.total
+            ),
+        });
+    }
+
     // 3) Not 要真的排除。
     let negated = store
         .search(base(

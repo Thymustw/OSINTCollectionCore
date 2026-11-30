@@ -13,7 +13,7 @@ Core（Rust）透過 HTTP 呼叫，不內嵌 Python（TECH_STACK §3）。
 | `POST /v1/embeddings` | `{"input": "..." 或 ["...", ...], "model"?: "multilingual-e5-small-int8"}`，回 OpenAI 格式 |
 | `GET /health` | 行程活著 |
 | `GET /ready` | 模型已載入且通過 sha256 |
-| `GET /metrics` | Prometheus：`osint_inference_requests_total{outcome}`、`_inputs_total`、`_tokens_total`、`_pending`、`_batch_seconds` |
+| `GET /metrics` | Prometheus：`osint_inference_requests_total{outcome,priority}`、`_inputs_total`、`_tokens_total`、`_pending`、`_batch_seconds` |
 
 **前綴由呼叫端加**（`passage: `／`query: `）。這個服務只算向量。
 
@@ -24,6 +24,20 @@ Core（Rust）透過 HTTP 呼叫，不內嵌 Python（TECH_STACK §3）。
 | 同時在推論或等待的請求達 `INFERENCE_MAX_PENDING` | 立刻 503＋`Retry-After: 1`，不排隊 |
 
 不排隊是刻意的：無限排隊會讓延遲無上限地成長，而且呼叫端看不出來。
+
+## 互動查詢優先（2026-11-30）
+
+帶 `X-Priority: interactive` 的請求（osint-api 段落檢索的查詢向量）：
+
+- 用**另一組名額** `INFERENCE_MAX_INTERACTIVE`（預設 2），不跟背景回填搶 `INFERENCE_MAX_PENDING`。
+- 取模型時**優先**：模型鎖以「段」為單位，背景請求在每段之間檢查有沒有互動請求在等，有就讓出。
+  互動查詢最多等背景正在跑的那一段。
+
+為什麼要有：2026-11-30 用 6 條並行、每次 8 段的請求模擬回填 25 秒，背景請求 24,369 次 503、110 次成功；
+同時打的 10 次搜尋查詢**全部**拿到 503，osint-api 全數降級成文件向量。回填期間段落檢索等於不能用。
+
+不帶 header（chunk-embedder）就是背景請求，行為與之前相同。**背景工作不要帶這個 header**，
+否則會擠掉搜尋查詢的名額。
 
 **沒有認證，只對內。** compose 把宿主埠綁在 `127.0.0.1:18091`。
 
@@ -77,7 +91,8 @@ pooling 與 ml-commons 設定相同：`pooling_mode: MEAN`、`normalize_result: 
 | 變數 | 預設 | 說明 |
 |---|---|---|
 | `INFERENCE_THREADS` | 4 | ORT intra-op 執行緒。owner 裁決常駐 4 核，回填時可放寬到 8（compose 的 `cpus` 要一起改） |
-| `INFERENCE_MAX_PENDING` | 4 | 同時在推論或等待的請求上限，超過回 503 |
+| `INFERENCE_MAX_PENDING` | 4 | 背景請求同時在推論或等待的上限，超過回 503 |
+| `INFERENCE_MAX_INTERACTIVE` | 2 | `X-Priority: interactive` 請求的名額（另計），超過回 503 |
 | `INFERENCE_MAX_BATCH` | 32 | 單一請求筆數上限 |
 | `INFERENCE_MAX_CHARS` | 8000 | 單筆字元上限，在 tokenize 之前先擋明顯不是段落的輸入 |
 | `INFERENCE_ONNX_PATH`／`INFERENCE_TOKENIZER_PATH` | `/opt/model/...` | |

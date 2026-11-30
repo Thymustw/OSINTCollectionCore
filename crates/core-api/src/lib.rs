@@ -15,6 +15,7 @@
 //! 的型別不相容問題。搬到 `tests/common/` 沒有這個風險，
 //! 而且讓「生產 build 不含測試密鑰」變成結構上必然，不是靠設定正確。
 
+mod chunk_search;
 mod error;
 mod extractors;
 mod import;
@@ -33,6 +34,7 @@ mod semantic_search;
 mod state;
 mod tokens;
 
+pub use chunk_search::{ChunkSearchState, MatchedChunk, Retrieval};
 pub use error::{ApiError, ErrorBody};
 pub use extractors::ClientIp;
 pub use import::{AUDIT_ACTION as IMPORT_AUDIT_ACTION, ImportRequest};

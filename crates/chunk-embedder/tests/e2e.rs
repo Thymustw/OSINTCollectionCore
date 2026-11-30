@@ -281,6 +281,7 @@ async fn embeds_chunks_shrinks_on_rechunk_and_clears_on_duplicate() {
                         field: schema::F_COLLECTION_IDS.into(),
                         value: col.id.to_string(),
                     }],
+                    source_includes: None,
                 })
                 .await
                 .unwrap();

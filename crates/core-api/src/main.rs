@@ -287,6 +287,23 @@ async fn run() -> Result<(), String> {
 
     warn_unimplemented_hybrid_weights(&cfg.search_hybrid);
 
+    // 段落檢索（M3-1）。這裡只建 HTTP client，不連 osint-inference：推論服務不在時
+    // 每次查詢降級回文件向量，不該讓 API 起不來。段落路需要語意搜尋那條 OpenSearch 連線。
+    let chunk_search = if semantic_search.is_none() {
+        None
+    } else {
+        match core_api::ChunkSearchState::new(&cfg.search_chunks) {
+            Ok(state) => Some(Arc::new(state)),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "段落檢索的推論 client 建立失敗；semantic／hybrid 會一律走文件向量"
+                );
+                None
+            }
+        }
+    };
+
     let state = AppState {
         metrics: metrics.clone(),
         auth: AuthState {
@@ -308,6 +325,7 @@ async fn run() -> Result<(), String> {
         search,
         semantic_search,
         hybrid_weights: cfg.search_hybrid.clone(),
+        chunk_search,
         ready,
         // 沒接上的後端不會變成「壞掉」，而是列進 `backends_missing`——
         // 「沒設定」與「壞了」的下一步完全不同。

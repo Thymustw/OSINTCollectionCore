@@ -97,6 +97,7 @@ pub fn test_app_with_backends(
         search: None,
         semantic_search: None,
         hybrid_weights: core_config::HybridSearchSection::default(),
+        chunk_search: None,
         ready: ready_always(),
         backends: ReadyProbe::new(checks),
         // 這支測試不驗 /ops/queues。

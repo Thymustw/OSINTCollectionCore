@@ -405,6 +405,8 @@ services:
     environment:
       <<: *osint-env
       OSINT__HTTP__BIND: 0.0.0.0:18080
+      # 段落檢索的查詢向量（M3-1）。osint-inference 不在時 API 退回文件向量，不會起不來。
+      OSINT__SEARCH_CHUNKS__INFERENCE_URL: http://osint-inference:18091
     ports:
       - "18080:18080"
     networks:
@@ -596,6 +598,8 @@ services:
     environment:
       INFERENCE_THREADS: "4"
       INFERENCE_MAX_PENDING: "4"
+      # 搜尋查詢（X-Priority: interactive）另一組名額，回填佔滿上面 4 個時搜尋仍可用。
+      INFERENCE_MAX_INTERACTIVE: "2"
     ports:
       - "127.0.0.1:18091:18091"
     networks:
