@@ -126,6 +126,7 @@ fn build_api(stack: &Stack, index: &str, role: Role) -> TestApi {
         search: Some(Arc::new(SearchState {
             store: stack.os.clone(),
             index: index.to_string(),
+            lexical_variants: true,
         })),
         semantic_search: None,
         hybrid_weights: core_config::HybridSearchSection::default(),

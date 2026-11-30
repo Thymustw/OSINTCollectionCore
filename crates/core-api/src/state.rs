@@ -116,6 +116,9 @@ pub type SharedObjects = Arc<dyn ObjectStore + Send + Sync>;
 pub struct SearchState {
     pub store: OpenSearchStore,
     pub index: String,
+    /// `[indexer].query_lexical_variants`：關鍵字查詢的兩岸用詞展開。`POST /search` 與
+    /// hybrid 的 BM25 半邊都用它（與 `osint-cli search` 同一個設定鍵）。
+    pub lexical_variants: bool,
 }
 
 /// `POST /api/v1/search/semantic` 與 `GET /objects/{id}/similar` 要用到的下游。

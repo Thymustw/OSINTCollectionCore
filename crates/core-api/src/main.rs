@@ -700,6 +700,7 @@ async fn connect_search(cfg: &AppConfig) -> Result<core_api::SearchState, String
         // 與 osint-indexer 讀同一個設定鍵。兩邊不一致的話搜尋會查到空 index，
         // 而且不會有任何錯誤訊息。
         index: cfg.indexer.index.clone(),
+        lexical_variants: cfg.indexer.query_lexical_variants,
     })
 }
 

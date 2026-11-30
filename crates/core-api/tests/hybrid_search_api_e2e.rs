@@ -108,6 +108,7 @@ fn build_api_with_store(
         search: Some(Arc::new(SearchState {
             store: search_store,
             index: index.to_string(),
+            lexical_variants: true,
         })),
         semantic_search: Some(Arc::new(SemanticSearchState {
             store: semantic_store,

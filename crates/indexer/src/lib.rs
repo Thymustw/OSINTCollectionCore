@@ -49,7 +49,8 @@ pub use projection::{IndexEntity, Provenance};
 pub use query::{QueryParseError, parse as parse_query};
 pub use schema::{DEFAULT_INDEX, DateField};
 pub use search::{
-    EntityFilter, SearchRequest, SearchRequestError, build as build_search, next_cursor,
+    BuildOptions, EntityFilter, SearchRequest, SearchRequestError, build as build_search,
+    build_with, next_cursor,
 };
 pub use service::{
     BatchProgress, FlushReport, IndexBounds, Indexer, PrepareOutcome, RebuildOptions,

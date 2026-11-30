@@ -110,6 +110,12 @@ compose 的 image 是原版 `opensearchproject/opensearch:2.19.6`，**不裝任�
   standard analyzer 一字一 token，繁體文件的「罰」用「罚」查不到（2026-11-16 第一版的迴歸，§23）。
   `highlight_expression` 是「原文查詢 OR 轉簡查詢」，adapter 把它翻成
   `highlight.highlight_query`，欄位含母欄位與 `.cjk`，**不含** `*_s`。
+* **查詢端兩岸用詞展開**（ADR-017 修訂 2026-11-30）：每個葉子再加 `tw2sp(q)`、`t2s(s2twp(q))` 兩個變體，
+  放進 `normalized.variants`（與 `normalized.expression` 同形的樹，第 i 棵取每個葉子的第 i 個變體，
+  變體不夠的葉子用主正規化文字補位）；adapter 把同位置葉子加進同一個 `dis_max`、只打 `*_s`。
+  `highlight_expression` 也帶上變體樹。`[indexer].query_lexical_variants = false` 關掉，
+  呼叫端用 `search::build_with(.., BuildOptions { lexical_variants })`；`search::build` 預設開。
+  索引端仍是 `t2s`，不改、不用重建。
 * **沒有**轉 `author`、`entities.name`、`entities.normalized_name`（KNOWN_GAPS §25）。
 
 `*_s` 必須是頂層欄位。sub-field 的內容被規定成跟母欄位同一段字，寫不進另一份簡體。

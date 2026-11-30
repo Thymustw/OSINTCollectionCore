@@ -103,7 +103,13 @@ pub async fn search(
     let search_state = search_or_unavailable(&state)?;
 
     let limit = request.effective_limit();
-    let query = search::build(&search_state.index, &request)?;
+    let query = search::build_with(
+        &search_state.index,
+        &request,
+        search::BuildOptions {
+            lexical_variants: search_state.lexical_variants,
+        },
+    )?;
 
     let started = Instant::now();
     let hits = search_state.store.search(query).await?;

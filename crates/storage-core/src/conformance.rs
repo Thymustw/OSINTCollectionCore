@@ -5663,6 +5663,7 @@ pub async fn assert_structured_search<S: SearchStore>(
             QueryExpr::Term(token.clone()),
         ]),
         fields: vec![SearchField::new("title", 1.0)],
+        variants: Vec::new(),
     });
     let paired_hits = store.search(paired).await?;
     if paired_hits.total != 3 {

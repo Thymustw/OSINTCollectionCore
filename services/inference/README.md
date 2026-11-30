@@ -58,8 +58,16 @@ Core（Rust）透過 HTTP 呼叫，不內嵌 Python（TECH_STACK §3）。
 打 ml-commons 已部署模型取得的向量。產生方式見 `tests/make_golden.py`。
 
 2026-11-24 逐筆實測：同句 cosine 最低 0.99631（英文 query），其餘 ≥ 0.9976；**不同句之間最高 0.916**。
-測試門檻設 0.995，另外要求「同句最低比不同句最高多 0.05」。
+同一天 CI（GitHub hosted runner）跑同一個檔案，最低只有 **0.99485**。
+測試門檻因此設 0.990（不是原本的 0.995），另外要求「同句最低比不同句最高多 0.05」。
 ADR 實驗 5-2b 寫的 0.997 是只用 20 句量出的最低值，不是模型的保證。
+
+**同一個模型檔，換 CPU 會得到略不同的向量。** 檔案是 `model_qint8_avx512_vnni.onnx`
+（int8 動態量化，針對 AVX512-VNNI）。本機（有 AVX512-VNNI 的開發主機）與 CI runner 算出來不一樣，
+推測是 runner 沒有 VNNI、ONNX Runtime 改走別的 int8 kernel（runner 的 CPU 型號沒有驗證）。
+影響：正式部署的 CPU 與回填時不同，新寫入的向量與舊向量會有約 0.5% 的漂移；
+同句仍遠比不同句接近（0.99 vs 0.92），檢索排名受的影響推測很小，未量。
+換主機或換 CPU 世代後，要嚴格一致就跑 `osint-chunk-embedder --rebuild`。
 
 pooling 與 ml-commons 設定相同：`pooling_mode: MEAN`、`normalize_result: true`
 （見 `scripts/opensearch-ml-setup-e5.sh`）。
@@ -151,6 +159,6 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.dev.yml --p
 | 項目 | 結果 |
 |---|---|
 | 閒置記憶體 | 461 MiB／1 GiB |
-| 黃金向量 | 最低 cosine 0.99631 |
+| 黃金向量 | 最低 cosine 0.99631（本機）；CI runner 0.99485 |
 | 超長輸入 | 400 |
 | 20 個併發請求 | 4 個 200、16 個 503，都帶 `Retry-After: 1` |

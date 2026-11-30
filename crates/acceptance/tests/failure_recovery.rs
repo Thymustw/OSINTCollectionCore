@@ -246,6 +246,7 @@ fn build_api(stack: &Stack, producer: Arc<EventProducer>, search: Option<SearchS
         graph_resolver: None,
         graph: None,
         graph_projection: None,
+        chunks: None,
         import: Some(Arc::new(ImportState {
             store: Arc::new(stack.pg.clone()),
             sink: Arc::new(sink),
@@ -681,6 +682,7 @@ async fn search_unavailable_does_not_block_ingestion() {
         Some(SearchState {
             store: search_store.clone(),
             index: index.clone(),
+            lexical_variants: true,
         }),
     );
 

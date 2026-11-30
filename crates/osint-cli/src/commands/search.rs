@@ -46,10 +46,16 @@ pub async fn run(ctx: &Context, args: SearchArgs) -> Result<(), CliError> {
     let index = ctx.cfg.indexer.index.clone();
     // build 會在打到 OpenSearch **之前**擋下語法錯與不合理的區間，
     // 那時使用者看到的是「怎麼改」而不是「沒有結果」。
-    let query =
-        indexer::search::build(&index, &request).map_err(|err| CliError::InvalidArgument {
-            message: err.to_string(),
-        })?;
+    let query = indexer::search::build_with(
+        &index,
+        &request,
+        indexer::search::BuildOptions {
+            lexical_variants: ctx.cfg.indexer.query_lexical_variants,
+        },
+    )
+    .map_err(|err| CliError::InvalidArgument {
+        message: err.to_string(),
+    })?;
 
     let store = ctx.search().await?;
     let hits = store.search(query).await?;

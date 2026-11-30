@@ -81,7 +81,7 @@ csv = "1.4.0"
 feed-rs = "2.4.0"
 # 應用端簡繁轉換（ADR-017）。釘死 0.4.0：`text_norm_version` 把這個版本寫進
 # index，升級轉換表必須同時改那個常數並重建。只要 t2s，不要 default 的 s2t。
-ferrous-opencc = { version = "=0.4.0", default-features = false, features = ["t2s-conversion"] }
+ferrous-opencc = { version = "=0.4.0", default-features = false, features = ["t2s-conversion", "s2t-conversion"] }
 hex = "0.4.3"
 import-format = { path = "crates/import-format" }
 ipnet = "2.12.2"

@@ -110,8 +110,32 @@ impl SearchRequest {
     }
 }
 
-/// 把請求翻成後端中立的結構化查詢。
+/// 組查詢的部署層級選項（不是請求參數——使用者不能逐次關掉）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildOptions {
+    /// 查詢端兩岸用詞展開（`[indexer].query_lexical_variants`），見 [`script::lexical_variants`]。
+    pub lexical_variants: bool,
+}
+
+impl Default for BuildOptions {
+    fn default() -> Self {
+        Self {
+            lexical_variants: true,
+        }
+    }
+}
+
+/// 把請求翻成後端中立的結構化查詢（預設選項：開兩岸用詞展開）。
 pub fn build(index: &str, request: &SearchRequest) -> Result<StructuredSearch, SearchRequestError> {
+    build_with(index, request, BuildOptions::default())
+}
+
+/// 同 [`build`]，可指定 [`BuildOptions`]。
+pub fn build_with(
+    index: &str,
+    request: &SearchRequest,
+    options: BuildOptions,
+) -> Result<StructuredSearch, SearchRequestError> {
     if let (Some(from), Some(to)) = (request.date_from, request.date_to)
         && from > to
     {
@@ -125,15 +149,24 @@ pub fn build(index: &str, request: &SearchRequest) -> Result<StructuredSearch, S
     // 原文樹打原文欄位，轉簡樹打 `*_s`，adapter 逐詞配對取高分（ADR-017）。
     // 2026-11-16 第一版把整棵樹轉簡後打全部欄位：standard analyzer 一字一 token，
     // `CRA 罰` 的「罚」在繁體文件的原文欄位對不上、在 `*_s` 又因 bigram 對不上，整題 0 筆。
+    // 兩岸用詞變體樹：每棵與主樹同形，第 i 棵取每個葉子的第 i 個變體；某葉子變體不夠
+    // 就用它的主正規化文字補位（adapter 會略過與主文字相同的葉子）。全部葉子都沒有變體 → 不送。
+    let variants: Vec<QueryExpr> = match (&expression, options.lexical_variants) {
+        (Some(orig), true) => variant_trees(orig),
+        _ => Vec::new(),
+    };
     let normalized = expression.clone().map(|orig| NormalizedSearch {
         expression: simplify_expr(orig),
         fields: schema::simplified_text_fields(),
+        variants: variants.clone(),
     });
-    // highlight 要同時框住兩種字形（NOT 底下的詞不會被 highlight，
+    // highlight 要同時框住兩種字形與兩岸用詞變體（NOT 底下的詞不會被 highlight，
     // 因為它仍在 Not 節點裡，不是被拿出來的 Term）。
     let highlight_expression = expression.clone().map(|orig| {
         let converted = simplify_expr(orig.clone());
-        QueryExpr::Or(vec![orig, converted])
+        let mut all = vec![orig, converted];
+        all.extend(variants.iter().cloned());
+        QueryExpr::Or(all)
     });
     let mut filters = Vec::new();
 
@@ -244,6 +277,36 @@ fn simplify_expr(expr: QueryExpr) -> QueryExpr {
         QueryExpr::And(parts) => QueryExpr::And(parts.into_iter().map(simplify_expr).collect()),
         QueryExpr::Or(parts) => QueryExpr::Or(parts.into_iter().map(simplify_expr).collect()),
         QueryExpr::Not(inner) => QueryExpr::Not(Box::new(simplify_expr(*inner))),
+    }
+}
+
+/// 每個葉子最多幾個兩岸用詞變體（[`script::lexical_variants`] 最多回 2 個）。
+fn variant_trees(expr: &QueryExpr) -> Vec<QueryExpr> {
+    let n = max_variants(expr);
+    (0..n).map(|i| nth_variant(expr, i)).collect()
+}
+
+fn max_variants(expr: &QueryExpr) -> usize {
+    match expr {
+        QueryExpr::Term(t) | QueryExpr::Phrase(t) => script::lexical_variants(t).len(),
+        QueryExpr::And(xs) | QueryExpr::Or(xs) => xs.iter().map(max_variants).max().unwrap_or(0),
+        QueryExpr::Not(x) => max_variants(x),
+    }
+}
+
+fn nth_variant(expr: &QueryExpr, i: usize) -> QueryExpr {
+    let pick = |t: &str| {
+        script::lexical_variants(t)
+            .into_iter()
+            .nth(i)
+            .unwrap_or_else(|| script::to_simplified(t))
+    };
+    match expr {
+        QueryExpr::Term(t) => QueryExpr::Term(pick(t)),
+        QueryExpr::Phrase(t) => QueryExpr::Phrase(pick(t)),
+        QueryExpr::And(xs) => QueryExpr::And(xs.iter().map(|x| nth_variant(x, i)).collect()),
+        QueryExpr::Or(xs) => QueryExpr::Or(xs.iter().map(|x| nth_variant(x, i)).collect()),
+        QueryExpr::Not(x) => QueryExpr::Not(Box::new(nth_variant(x, i))),
     }
 }
 
@@ -547,6 +610,72 @@ mod tests {
             QueryExpr::And(ref and_parts)
                 if matches!(and_parts.last(), Some(QueryExpr::Not(_)))
         ));
+    }
+
+    /// 兩岸用詞展開：`勒索 軟體` 產生一棵變體樹（「勒索」補位用主文字），highlight 也帶上；
+    /// 關掉選項時不產生變體，與舊行為相同。
+    #[test]
+    fn lexical_variant_trees_follow_the_query_shape_and_can_be_disabled() {
+        let mut req = request();
+        req.query = "勒索 軟體".into();
+        let built = build("idx", &req).unwrap();
+        let normalized = built.normalized.as_ref().expect("normalized");
+        assert_eq!(
+            normalized.variants,
+            vec![QueryExpr::And(vec![
+                QueryExpr::Term("勒索".into()),
+                QueryExpr::Term("软件".into()),
+            ])]
+        );
+        let QueryExpr::Or(parts) = built.highlight_expression.as_ref().expect("highlight") else {
+            panic!("highlight 應是 Or");
+        };
+        assert_eq!(parts.len(), 3, "原文＋轉簡＋一棵變體");
+
+        let off = build_with(
+            "idx",
+            &req,
+            BuildOptions {
+                lexical_variants: false,
+            },
+        )
+        .unwrap();
+        assert!(off.normalized.expect("normalized").variants.is_empty());
+        let QueryExpr::Or(parts) = off.highlight_expression.expect("highlight") else {
+            panic!("highlight 應是 Or");
+        };
+        assert_eq!(parts.len(), 2, "關掉時 highlight 回到原文＋轉簡");
+    }
+
+    /// 人名、編號沒有變體：不送任何變體樹（不多打子查詢）。
+    #[test]
+    fn queries_without_lexical_variants_send_no_variant_trees() {
+        let mut req = request();
+        req.query = "秦剛 CVE-2026-0001".into();
+        let built = build("idx", &req).unwrap();
+        assert!(built.normalized.expect("normalized").variants.is_empty());
+    }
+
+    /// `文件` 有兩個變體、`秦剛` 沒有：第二棵樹裡秦剛用主文字補位，形狀不變。
+    #[test]
+    fn variant_trees_pad_leaves_with_fewer_variants() {
+        let mut req = request();
+        req.query = "秦剛 文件".into();
+        let built = build("idx", &req).unwrap();
+        let variants = built.normalized.expect("normalized").variants;
+        assert_eq!(
+            variants,
+            vec![
+                QueryExpr::And(vec![
+                    QueryExpr::Term("秦刚".into()),
+                    QueryExpr::Term("文档".into()),
+                ]),
+                QueryExpr::And(vec![
+                    QueryExpr::Term("秦刚".into()),
+                    QueryExpr::Term("档案".into()),
+                ]),
+            ]
+        );
     }
 
     #[test]

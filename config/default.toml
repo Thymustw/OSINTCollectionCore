@@ -150,6 +150,10 @@ bulk_max_retries = 3
 # （[collector.backpressure]），與這裡無關。設計理由見 crates/indexer/src/batch.rs。
 lag_threshold = 5000
 backpressure_sleep_ms = 200
+# 關鍵字搜尋的查詢端兩岸用詞展開（OpenCC tw2sp＋s2twp）。只改查詢、不動索引：
+# 「軟體」也查「软件」、「软件」也查「軟體」。代價是詞義較寬的詞會多對到東西
+# （查「檔案」也命中「文件」）。設 false 立即回到只做字形轉換，不用重建。
+query_lexical_variants = true
 
 [graph_worker]
 # 18080–18085 已分別是 api／collector／normalizer／deduplicator／

@@ -269,7 +269,13 @@ pub async fn hybrid_search(
         limit: Some(pool),
         ..SearchRequest::default()
     };
-    let bm25_query = indexer_search::build(&search_state.index, &bm25_request)?;
+    let bm25_query = indexer_search::build_with(
+        &search_state.index,
+        &bm25_request,
+        indexer_search::BuildOptions {
+            lexical_variants: search_state.lexical_variants,
+        },
+    )?;
 
     let started = Instant::now();
     let embedded = semantic_state

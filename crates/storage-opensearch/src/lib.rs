@@ -1093,7 +1093,8 @@ fn build_search_body(query: &StructuredSearch) -> Result<Value, StorageError> {
                     original: &query.fields,
                     normalized: &normalized.fields,
                 };
-                translate_paired(expr, &normalized.expression, leaf_fields, 0)?
+                let variants: Vec<&QueryExpr> = normalized.variants.iter().collect();
+                translate_paired(expr, &normalized.expression, &variants, leaf_fields, 0)?
             }
             None => translate_expr(expr, &query.fields, 0)?,
         };
@@ -1295,9 +1296,13 @@ struct LeafFields<'a> {
 /// 同一邊同時命中兩個詞，兩種情況都漏。
 /// `dis_max` 是葉子的一部分，不算一層深度——深度上限與沒有正規化時相同。
 /// 兩邊文字相同（英文、數字）時只送一個 multi_match 打全部欄位，少一個子查詢。
+///
+/// `variants`（兩岸用詞展開，可為空）與 `normalized` 同形，同位置的葉子以同一組正規化欄位加進
+/// 同一個 `dis_max`——取最高分，是 OR 不是加總；文字與主正規化葉子相同者略過。
 fn translate_paired(
     expr: &QueryExpr,
     normalized: &QueryExpr,
+    variants: &[&QueryExpr],
     fields: LeafFields<'_>,
     depth: u32,
 ) -> Result<Value, StorageError> {
@@ -1308,21 +1313,45 @@ fn translate_paired(
             ),
         });
     }
-    let leaf = |orig: &str, norm: &str, clause: fn(&str, &[SearchField]) -> Value| {
-        if orig == norm {
-            let all: Vec<SearchField> = fields
-                .original
-                .iter()
-                .chain(fields.normalized)
-                .cloned()
-                .collect();
-            clause(orig, &all)
-        } else {
-            json!({ "dis_max": { "queries": [
+    // 同位置的變體葉子文字。形狀不同（不是同類葉子）就是呼叫端錯，直接拒絕。
+    let variant_texts = |is_phrase: bool| -> Result<Vec<&str>, StorageError> {
+        variants
+            .iter()
+            .map(|v| match (v, is_phrase) {
+                (QueryExpr::Term(t), false) | (QueryExpr::Phrase(t), true) => Ok(t.as_str()),
+                _ => Err(shape_mismatch()),
+            })
+            .collect()
+    };
+    let leaf =
+        |orig: &str, norm: &str, extra: Vec<&str>, clause: fn(&str, &[SearchField]) -> Value| {
+            let mut extra: Vec<&str> = extra.into_iter().filter(|v| *v != norm).collect();
+            extra.dedup();
+            if orig == norm && extra.is_empty() {
+                let all: Vec<SearchField> = fields
+                    .original
+                    .iter()
+                    .chain(fields.normalized)
+                    .cloned()
+                    .collect();
+                return clause(orig, &all);
+            }
+            let mut queries = vec![
                 clause(orig, fields.original),
                 clause(norm, fields.normalized),
-            ] } })
-        }
+            ];
+            queries.extend(extra.into_iter().map(|v| clause(v, fields.normalized)));
+            json!({ "dis_max": { "queries": queries } })
+        };
+    // 往下一層：把每棵變體樹的第 i 個子節點拿出來。
+    let children = |i: usize| -> Result<Vec<&QueryExpr>, StorageError> {
+        variants
+            .iter()
+            .map(|v| match v {
+                QueryExpr::And(xs) | QueryExpr::Or(xs) => xs.get(i).ok_or_else(shape_mismatch),
+                _ => Err(shape_mismatch()),
+            })
+            .collect()
     };
     let pair_all = |a: &[QueryExpr], b: &[QueryExpr]| -> Result<Vec<Value>, StorageError> {
         if a.len() != b.len() {
@@ -1330,18 +1359,30 @@ fn translate_paired(
         }
         a.iter()
             .zip(b)
-            .map(|(x, y)| translate_paired(x, y, fields, depth + 1))
+            .enumerate()
+            .map(|(i, (x, y))| translate_paired(x, y, &children(i)?, fields, depth + 1))
             .collect()
     };
     Ok(match (expr, normalized) {
-        (QueryExpr::Term(orig), QueryExpr::Term(norm)) => leaf(orig, norm, term_clause),
-        (QueryExpr::Phrase(orig), QueryExpr::Phrase(norm)) => leaf(orig, norm, phrase_clause),
+        (QueryExpr::Term(orig), QueryExpr::Term(norm)) => {
+            leaf(orig, norm, variant_texts(false)?, term_clause)
+        }
+        (QueryExpr::Phrase(orig), QueryExpr::Phrase(norm)) => {
+            leaf(orig, norm, variant_texts(true)?, phrase_clause)
+        }
         (QueryExpr::And(a), QueryExpr::And(b)) => json!({ "bool": { "must": pair_all(a, b)? } }),
         (QueryExpr::Or(a), QueryExpr::Or(b)) => {
             json!({ "bool": { "should": pair_all(a, b)?, "minimum_should_match": 1 } })
         }
         (QueryExpr::Not(a), QueryExpr::Not(b)) => {
-            let clause = translate_paired(a, b, fields, depth + 1)?;
+            let inner: Vec<&QueryExpr> = variants
+                .iter()
+                .map(|v| match v {
+                    QueryExpr::Not(x) => Ok(x.as_ref()),
+                    _ => Err(shape_mismatch()),
+                })
+                .collect::<Result<_, _>>()?;
+            let clause = translate_paired(a, b, &inner, fields, depth + 1)?;
             json!({ "bool": { "must": [{ "match_all": {} }], "must_not": [clause] } })
         }
         _ => return Err(shape_mismatch()),
@@ -1736,6 +1777,7 @@ mod tests {
         query.normalized = Some(storage_core::NormalizedSearch {
             expression: normalized,
             fields: vec![SearchField::new("title_s", 3.0)],
+            variants: Vec::new(),
         });
         query
     }
@@ -1796,6 +1838,63 @@ mod tests {
         for q in inner {
             assert_eq!(q.pointer("/multi_match/type"), Some(&json!("phrase")));
         }
+    }
+
+    /// 兩岸用詞變體：`勒索 軟體` 的「軟體」葉子 dis_max 多一條「软件」打簡體副本；
+    /// 「勒索」三種文字都一樣的變體不重複加子句。
+    #[test]
+    fn lexical_variants_join_the_same_dis_max() {
+        let mut query = with_normalized(
+            QueryExpr::And(vec![
+                QueryExpr::Term("勒索".into()),
+                QueryExpr::Term("軟體".into()),
+            ]),
+            QueryExpr::And(vec![
+                QueryExpr::Term("勒索".into()),
+                QueryExpr::Term("软体".into()),
+            ]),
+        );
+        query.normalized.as_mut().unwrap().variants = vec![QueryExpr::And(vec![
+            QueryExpr::Term("勒索".into()),
+            QueryExpr::Term("软件".into()),
+        ])];
+        let body = build_search_body(&query).unwrap();
+        let must = body
+            .pointer("/query/bool/must/0/bool/must")
+            .and_then(Value::as_array)
+            .expect("And → bool.must");
+        assert!(
+            must[0].get("multi_match").is_some(),
+            "三種文字都相同的葉子仍是單一 multi_match：{}",
+            must[0]
+        );
+        let queries = must[1]
+            .pointer("/dis_max/queries")
+            .and_then(Value::as_array)
+            .expect("dis_max");
+        let texts: Vec<_> = queries
+            .iter()
+            .map(|q| q.pointer("/multi_match/query").cloned().unwrap())
+            .collect();
+        assert_eq!(texts, vec![json!("軟體"), json!("软体"), json!("软件")]);
+        assert_eq!(
+            queries[2].pointer("/multi_match/fields"),
+            Some(&json!(["title_s^3"])),
+            "變體只打簡體副本"
+        );
+    }
+
+    #[test]
+    fn lexical_variants_with_different_shape_are_rejected() {
+        let mut query = with_normalized(
+            QueryExpr::Term("軟體".into()),
+            QueryExpr::Term("软体".into()),
+        );
+        query.normalized.as_mut().unwrap().variants = vec![QueryExpr::Phrase("软件".into())];
+        assert!(matches!(
+            build_search_body(&query),
+            Err(StorageError::Configuration { .. })
+        ));
     }
 
     #[test]

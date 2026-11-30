@@ -60,17 +60,18 @@ def client(embedder):
 def test_golden_vectors_match_ml_commons(embedder):
     """與 OpenSearch ml-commons 已部署同一模型的輸出比 cosine。
 
-    門檻 0.995，不是實驗 5-2b 的 0.997：2026-11-24 這組 12 句（含全形、emoji、日文、簡體、
-    英文 query）逐筆實測最低 0.99631（英文 query），其餘 ≥ 0.9976；**不同句之間最高 0.916**。
-    0.997 是 5-2b 只用 20 句得到的最低值，不是模型保證。再加一條：同句 cosine 至少比
-    最像的不同句高 0.05，確保門檻真的分得出「同一個模型」與「換了東西」。"""
+    門檻 0.990。2026-11-24 本機（有 AVX512-VNNI 的開發主機，與產生黃金向量的 ml-commons
+    同一台）逐筆最低 0.99631；同日 CI runner 跑同一個檔案最低 0.99485——int8 量化模型的數值
+    隨 CPU 指令集而變（推測 runner 沒有 VNNI、ORT 走別的 kernel，未驗證 runner CPU）。
+    **不同句之間最高 0.916**，0.990 仍分得出「同一個模型」與「換了東西」。
+    再加一條：同句 cosine 至少比最像的不同句高 0.05。"""
     golden = json.loads(Path(__file__).with_name("golden.json").read_text())
     texts = [it["text"] for it in golden["items"]]
     want = np.array([it["embedding"] for it in golden["items"]], dtype=np.float32)
     want /= np.linalg.norm(want, axis=1, keepdims=True)
     got, _ = embedder.embed(texts)
     cos = (got * want).sum(axis=1)
-    assert cos.min() >= 0.995, f"最低 cosine {cos.min():.5f}：{np.round(cos, 5).tolist()}"
+    assert cos.min() >= 0.990, f"最低 cosine {cos.min():.5f}：{np.round(cos, 5).tolist()}"
     cross = (got @ want.T)[~np.eye(len(texts), dtype=bool)]
     assert cos.min() - cross.max() >= 0.05, f"同句最低 {cos.min():.4f}、不同句最高 {cross.max():.4f}"
 

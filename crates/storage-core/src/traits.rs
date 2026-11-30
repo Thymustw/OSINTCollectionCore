@@ -1662,6 +1662,12 @@ pub struct NormalizedSearch {
     pub expression: QueryExpr,
     /// 存正規化副本的欄位（例如 `title_s`）。
     pub fields: Vec<SearchField>,
+    /// 其他詞彙變體樹（兩岸用詞展開）。每棵都必須與 `expression` **形狀相同**、打同一組
+    /// [`Self::fields`]；adapter 把同位置的葉子加進同一個「取高分」（OpenSearch `dis_max`），
+    /// 所以是 OR 不是加總。文字與主變體相同的葉子由 adapter 略過。空 = 不展開（舊行為）。
+    /// `#[serde(default)]`：舊的序列化請求沒有這個欄位。
+    #[serde(default)]
+    pub variants: Vec<QueryExpr>,
 }
 
 /// 搜尋投影的**寫入與查詢**。

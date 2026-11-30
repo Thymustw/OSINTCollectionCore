@@ -506,6 +506,15 @@ pub struct IndexerSection {
     pub lag_threshold: u64,
     /// 降速時的基礎延遲（毫秒）。實際延遲會依超出門檻的倍數放大，最多 8 倍。
     pub backpressure_sleep_ms: u64,
+    /// 關鍵字搜尋的查詢端兩岸用詞展開（「軟體」也查「软件」、「软件」也查「軟體」）。
+    /// 只改查詢、不動索引，關掉立即回到只做字形轉換的行為，不用重建。
+    /// `POST /search`、hybrid 的 BM25 半邊與 `osint-cli search` 都讀這一項。
+    #[serde(default = "default_true")]
+    pub query_lexical_variants: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for IndexerSection {
@@ -520,6 +529,7 @@ impl Default for IndexerSection {
             bulk_max_retries: 3,
             lag_threshold: 5_000,
             backpressure_sleep_ms: 200,
+            query_lexical_variants: true,
         }
     }
 }
