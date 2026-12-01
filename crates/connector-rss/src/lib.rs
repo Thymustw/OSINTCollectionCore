@@ -13,7 +13,7 @@ use connector_sdk::{
     ParsedItem,
 };
 use core_model::{Connector, RawEvidence, Source};
-use feed_rs::model::{FeedType, Text};
+use feed_rs::model::{Content, FeedType, Text};
 use serde_json::{Value, json};
 
 /// RSS／Atom connector。
@@ -186,11 +186,21 @@ pub fn parse_feed(body: &[u8]) -> Result<Vec<ParsedItem>, ConnectorError> {
         .map(|entry| {
             let url = entry.links.first().map(|link| link.href.clone());
             let title = entry.title.as_ref().map(text_value);
+            // summary／content 常是 HTML（RSS description、content:encoded、Atom type="html"），
+            // 轉成保留段落的純文字（ADR-016 D4，M3-2）。全文放 body_text，不再塞進 summary：
+            // 以前沒有 summary 時拿全文 HTML 當 summary，body 永遠是空的，切段只切得到摘要。
             let summary = entry
                 .summary
                 .as_ref()
-                .map(text_value)
-                .or_else(|| entry.content.as_ref().and_then(|c| c.body.clone()));
+                .map(|t| content_clean::html_to_text(&t.content))
+                .filter(|s| !s.is_empty());
+            let body_text = entry
+                .content
+                .as_ref()
+                .filter(|c| is_textual(c))
+                .and_then(|c| c.body.as_deref())
+                .map(content_clean::html_to_text)
+                .filter(|s| !s.is_empty());
             let published_at: Option<DateTime<Utc>> =
                 entry.published.map(|ts| ts.with_timezone(&Utc));
             let author = entry
@@ -202,6 +212,10 @@ pub fn parse_feed(body: &[u8]) -> Result<Vec<ParsedItem>, ConnectorError> {
             attributes.insert("feed_type".into(), json!(feed_kind));
             if let Some(feed_title) = &feed_title {
                 attributes.insert("feed_title".into(), json!(feed_title));
+            }
+            attributes.insert("clean_version".into(), json!(content_clean::CLEAN_VERSION));
+            if let Some(body_text) = body_text {
+                attributes.insert("body_text".into(), json!(body_text));
             }
             ParsedItem {
                 external_id: Some(entry.id),
@@ -219,6 +233,13 @@ pub fn parse_feed(body: &[u8]) -> Result<Vec<ParsedItem>, ConnectorError> {
 
 fn text_value(text: &Text) -> String {
     text.content.clone()
+}
+
+/// Atom 的 content 若是非文字 MIME（例如 image/png），body 是 base64，不能當正文。
+/// RSS 的 content:encoded 由 feed-rs 標成 text/html。
+fn is_textual(content: &Content) -> bool {
+    let mime = content.content_type.as_str();
+    mime.starts_with("text/") || mime.contains("html") || mime.contains("xml")
 }
 
 #[cfg(test)]
@@ -278,6 +299,67 @@ mod tests {
         assert_eq!(items[0].attributes["feed_type"], "atom");
         assert_eq!(items[0].attributes["feed_title"], "Atom Fixture");
         assert_eq!(items[0].author.as_deref(), Some("Atom Author"));
+    }
+
+    /// 新聞網站常見寫法：description 是包 HTML 的短摘要，content:encoded 是全文 HTML。
+    const RSS_FULLTEXT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>News</title>
+    <link>http://127.0.0.1/</link>
+    <description>fixture</description>
+    <item>
+      <title>韌體漏洞</title>
+      <link>http://127.0.0.1/a</link>
+      <guid>a</guid>
+      <description><![CDATA[<p><img src="x.jpg"/>研究人員指出<b>路由器</b>漏洞。</p>]]></description>
+      <content:encoded><![CDATA[<p>第一段。</p><p>第二段 &amp; 補充。</p><ul><li>受影響型號甲</li></ul><script>alert(1)</script>]]></content:encoded>
+    </item>
+    <item>
+      <title>只有全文</title>
+      <link>http://127.0.0.1/b</link>
+      <guid>b</guid>
+      <content:encoded><![CDATA[<p>全文一。</p><p>全文二。</p>]]></content:encoded>
+    </item>
+  </channel>
+</rss>
+"#;
+
+    #[test]
+    fn rss_content_becomes_body_text_and_summary_is_plain() {
+        let items = parse_feed(RSS_FULLTEXT.as_bytes()).unwrap();
+        assert_eq!(items[0].summary.as_deref(), Some("研究人員指出路由器漏洞。"));
+        assert_eq!(
+            items[0].attributes["body_text"],
+            "第一段。\n\n第二段 & 補充。\n\n受影響型號甲"
+        );
+        assert_eq!(items[0].attributes["clean_version"], content_clean::CLEAN_VERSION);
+        // 以前沒有 description 時把全文 HTML 塞進 summary；現在 summary 留空、全文進 body。
+        assert_eq!(items[1].summary, None);
+        assert_eq!(items[1].attributes["body_text"], "全文一。\n\n全文二。");
+    }
+
+    #[test]
+    fn atom_html_content_becomes_body_text() {
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>A</title><id>urn:a</id><updated>2026-09-10T12:00:00Z</updated>
+  <entry>
+    <title>T</title><id>urn:a:1</id><updated>2026-09-10T12:00:00Z</updated>
+    <summary type="html">&lt;p&gt;摘要&lt;/p&gt;</summary>
+    <content type="html">&lt;h2&gt;小標&lt;/h2&gt;&lt;p&gt;內文&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+        let items = parse_feed(atom.as_bytes()).unwrap();
+        assert_eq!(items[0].summary.as_deref(), Some("摘要"));
+        assert_eq!(items[0].attributes["body_text"], "小標\n\n內文");
+    }
+
+    #[test]
+    fn plain_rss_has_no_body_text() {
+        let items = parse_feed(RSS.as_bytes()).unwrap();
+        assert_eq!(items[0].summary.as_deref(), Some("test item"));
+        assert!(items[0].attributes.get("body_text").is_none());
     }
 
     #[test]

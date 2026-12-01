@@ -11,6 +11,7 @@ description = "Static Web connector（GuardedFetcher + scraper 內容抽取）"
 async-trait = { workspace = true }
 chrono = { workspace = true }
 connector-sdk = { workspace = true }
+content-clean = { workspace = true }
 core-model = { workspace = true }
 scraper = { workspace = true }
 serde = { workspace = true }

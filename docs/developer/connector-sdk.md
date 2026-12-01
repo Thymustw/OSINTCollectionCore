@@ -7,7 +7,7 @@
 ```text
 crates/connector-sdk           ConnectorTrait、SSRF Guard、SourcePolicy、GuardedFetcher、EvidenceSink
 crates/connector-rss           RSS 2.0／Atom 1.0（feed-rs）
-crates/connector-static-web    Static Web（scraper 抽 title／description／正文）
+crates/connector-static-web    Static Web（scraper 抽 title／description；正文走 content-clean 主內容擷取）
 crates/connector-rest-api      REST JSON API（整份 response 存 RawEvidence）
 ```
 

@@ -89,6 +89,19 @@ job 標成 cancelled（`error`＝「collector 停止時中斷」）、connector 
 
 Redpanda consumer 訂閱 `raw.collected`（`enable.auto.commit=false`，處理完 `commit_last`）。載入 RawEvidence metadata（Postgres）+ body（物件儲存）。RSS／Atom 走 `connector-rss::parse_feed`（`object_type=Article`）；Static Web 走 `connector-static-web::parse_html`（`object_type=WebPage`）。publish `object.normalized` 只在有寫 Document 時。
 
+內容清理（ADR-016 D4，M3-2）在 connector 的 parse 函式裡做，normalizer 只讀 `ParsedItem.attributes.body_text` 當 `Document.body`：
+
+| 來源 | summary | body（`attributes.body_text`） | 其他屬性 |
+|---|---|---|---|
+| RSS／Atom | `content_clean::html_to_text(summary)`，去 HTML | `html_to_text(content:encoded／Atom content)`；非文字 MIME（base64）略過；沒有全文就不設 | `clean_version` |
+| Static Web | meta description | `content_clean::extract_main`：rs-trafilatura 主內容＋表格儲存格前處理＋段落換行還原；失敗退回整頁可見文字 | `clean_version`、`extraction_quality`、`extraction_suspect`（< 0.6）、失敗時 `extraction_fallback` |
+
+- **改了任何清理行為就把 `content_clean::CLEAN_VERSION` 加 1**。它不參與 `content_hash`，但重新正規化（M3-3）靠它找出用舊規則清的文件。
+- 清理結果會改變 `content_hash`（title／summary／body 正規化後的雜湊），同一篇文章用新舊規則清出來的雜湊不同。去重 Stage 1／2（external_id、canonical_url）仍能抓到同一項；未實測新舊版本共存時的 Stage 3 行為。
+- RSS 以前沒有 summary 時把全文 HTML 塞進 summary、`body` 永遠空；現在全文進 `body`、summary 留空。
+- 實測數據與試過但不採用的做法見 ADR-016「中文網頁擷取」。真實頁回歸測試（`#[ignore]`，需要本機 `eval/.cache/`）：
+  `cargo nextest run --cargo-profile release -p content-clean --run-ignored only`（約 16 秒；debug 約 3 分鐘）。
+
 **匯入（push）路徑**：`metadata["import"]` 帶有 `ImportSpec`（由 `POST /api/v1/import` 寫入）時，改走 `import-format` 解析，每筆紀錄一份 Document（`object_type` 由上傳者指定，預設 `report`）。`kind=manual` 一律 `SkippedUnsupported`。
 
 **沒有 `ImportSpec` 的 JSON／CSV 仍然 `SkippedUnsupported`**（例如 REST API connector 抓回來的任意 JSON）：沒有欄位對映就不知道哪個鍵是 title，猜一組會產生看起來正常、內容其實錯位的 Document。這不是「還沒做」，是刻意的邊界。細節見 `docs/developer/import-api.md`。

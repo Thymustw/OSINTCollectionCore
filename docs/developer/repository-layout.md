@@ -1,4 +1,4 @@
-# Repository layout（38 個 crate；resolver／merge／ai-gateway／stix-adapter／chunker 目前是函式庫；十二個 Rust 服務 binary 與 Python 的 `osint-inference` 都在 compose 的 `app` profile）
+# Repository layout（39 個 crate；resolver／merge／ai-gateway／stix-adapter／chunker／content-clean 目前是函式庫；十二個 Rust 服務 binary 與 Python 的 `osint-inference` 都在 compose 的 `app` profile）
 
 Cargo workspace：`edition = "2024"`、`resolver = "3"`、`rust-version = "1.100.0"`；工具鏈 pin 在 `rust-toolchain.toml` 的 `channel = "1.100.0"`（2026-11-16 起釘版，與 `docker/Dockerfile` 的 `RUST_IMAGE` 同步升）。
 
@@ -25,8 +25,9 @@ crates/
   storage-s3/            ObjectStore
   storage-neo4j/         GraphStore + ProjectionStore
   connector-sdk/         ConnectorTrait、SSRF Guard、NetworkRule、RawEvidence sink
-  connector-rss/         RSS 2.0／Atom 1.0（feed-rs）
-  connector-static-web/  Static Web（scraper）
+  connector-rss/         RSS 2.0／Atom 1.0（feed-rs）；summary／全文經 content-clean 轉純文字
+  connector-static-web/  Static Web（scraper）；正文經 content-clean 主內容擷取
+  content-clean/         內容清理（ADR-016 D4，M3-2）：rs-trafilatura 主內容擷取＋表格儲存格前處理＋段落換行還原、HTML 片段轉純文字；純計算，無獨立 binary
   connector-rest-api/    REST JSON API
   import-format/         JSON／CSV 匯入的欄位對映與有界解析（core-api 與 normalizer 共用）
   collector/             排程服務（osint-collector）：cron、有界併發、raw.collected

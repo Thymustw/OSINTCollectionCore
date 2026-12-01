@@ -1,0 +1,14 @@
+[package]
+name = "content-clean"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "內容清理（ADR-016 D4，階段 5 M3-2）：網頁主內容擷取（rs-trafilatura＋表格儲存格前處理）、HTML 片段轉保留結構的純文字。純計算，不做 I/O"
+
+[dependencies]
+# 網頁主內容擷取。0.2.2 在 Rust 1.100 直接可編、無 C／C++ 相依（2026-12-01 實測）。
+# 已知問題：同一個表格儲存格裡的多個 <p> 會被黏成一串（ADR-016 實驗 5-2d），由 split_cells 前處理修正。
+rs-trafilatura = { workspace = true }
+scraper = { workspace = true }

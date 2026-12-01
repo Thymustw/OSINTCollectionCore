@@ -1,6 +1,8 @@
 //! Static Web connector。
 //!
-//! 抓取走 `connector-sdk` 的 SSRF Guard／rate limit；解析用 `scraper` 抽 title／description／正文。
+//! 抓取走 `connector-sdk` 的 SSRF Guard／rate limit；title／description 用 `scraper` 抽，
+//! 正文用 `content-clean::extract_main`（rs-trafilatura，ADR-016 D4／M3-2）；擷取失敗時退回
+//! 舊的「article／main／body 可見文字」做法，不讓原本抽得到的頁面變成空白。
 //! 一次 collect 把整份 HTML 存成一筆 RawEvidence。
 //!
 //! Checkpoint：優先 HTTP ETag／Last-Modified（304 不算新內容）；沒有條件標頭時用 body SHA-256
@@ -18,14 +20,16 @@ use scraper::{Html, Selector};
 use serde::Deserialize;
 use serde_json::json;
 
-/// 從 HTML 抽出的主要欄位。不是完整 readability。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 從 HTML 抽出的主要欄位。
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExtractedPage {
     pub title: Option<String>,
     pub description: Option<String>,
     pub body_text: String,
     pub site_name: Option<String>,
     pub author: Option<String>,
+    /// rs-trafilatura 的擷取品質（0～1）。`None`＝主內容擷取失敗、正文來自退回做法。
+    pub extraction_quality: Option<f64>,
 }
 
 /// Static Web connector。
@@ -220,6 +224,21 @@ pub fn parse_html(body: &[u8]) -> Result<Vec<ParsedItem>, ConnectorError> {
     let mut attributes = serde_json::Map::new();
     attributes.insert("body_text".into(), json!(page.body_text));
     attributes.insert("connector_type".into(), json!("static_web"));
+    attributes.insert("clean_version".into(), json!(content_clean::CLEAN_VERSION));
+    match page.extraction_quality {
+        Some(quality) => {
+            attributes.insert("extraction_quality".into(), json!(quality));
+            // 只標記不丟棄：低分頁多半是影片／圖輯頁，正文本來就只有一兩句（2026-12-01 實測）。
+            attributes.insert(
+                "extraction_suspect".into(),
+                json!(quality < content_clean::LOW_QUALITY),
+            );
+        }
+        None => {
+            attributes.insert("extraction_suspect".into(), json!(true));
+            attributes.insert("extraction_fallback".into(), json!(true));
+        }
+    }
     if let Some(site_name) = &page.site_name {
         attributes.insert("site_name".into(), json!(site_name));
     }
@@ -244,7 +263,10 @@ pub fn extract_page(body: &[u8]) -> ExtractedPage {
     let description = meta_content(&document, "description")
         .or_else(|| meta_content(&document, "og:description"))
         .or_else(|| meta_content(&document, "twitter:description"));
-    let body_text = visible_text(&document);
+    let (body_text, extraction_quality) = match content_clean::extract_main(&html) {
+        Some(main) => (main.text, Some(main.quality)),
+        None => (visible_text(&document), None),
+    };
     let site_name = meta_content(&document, "og:site_name");
     let author = meta_content(&document, "author");
     ExtractedPage {
@@ -253,6 +275,7 @@ pub fn extract_page(body: &[u8]) -> ExtractedPage {
         body_text,
         site_name,
         author,
+        extraction_quality,
     }
 }
 
@@ -388,6 +411,44 @@ mod tests {
                 .unwrap()
                 .contains("main body")
         );
+    }
+
+    #[test]
+    fn main_content_drops_navigation_and_keeps_paragraph_breaks() {
+        // 版型照新聞網站（壓縮過、標籤緊貼）：<main> 裡每段一個 <div><p>。
+        // rs-trafilatura 對太短或太單純的合成頁會走另一條路徑（整篇併成一個 <p>，甚至只留一段），
+        // 不代表真實頁的行為，所以正文要有幾段不同的句子。
+        let sentences = [
+            "研究人員指出，攻擊者利用路由器韌體漏洞取得遠端控制權限，影響範圍遍及多個國家。",
+            "資安廠商表示，受影響的設備多半仍使用出廠預設密碼，管理介面直接暴露在網際網路上。",
+            "主管機關呼籲使用者盡速更新韌體，並關閉不必要的遠端管理功能，以降低遭入侵的風險。",
+            "分析人員認為，這波攻擊與先前針對邊界設備的行動手法相近，可能出自同一個組織。",
+            "部分企業已開始盤點網路設備清單，並要求供應商提供修補時程與替代方案。",
+        ];
+        let body: String = sentences
+            .iter()
+            .map(|s| format!("<div class=\"x\"><p class=\"y\">{s}</p></div>"))
+            .collect();
+        let html = format!(
+            "<html><head><title>韌體漏洞</title></head><body>\
+             <nav><a href='/'>首頁</a> <a href='/news'>新聞</a> <a href='/about'>關於我們</a></nav>\
+             <main><div><h1>韌體漏洞</h1></div>{body}</main>\
+             <footer>訂閱電子報 版權所有</footer></body></html>"
+        );
+        let page = extract_page(html.as_bytes());
+        for s in sentences {
+            assert!(
+                page.body_text.lines().any(|l| l == s),
+                "每段要各自成行：{s}\n---\n{}",
+                page.body_text
+            );
+        }
+        assert!(!page.body_text.contains("關於我們"), "導覽列不該進正文：{}", page.body_text);
+        assert!(!page.body_text.contains("訂閱電子報"), "頁尾不該進正文：{}", page.body_text);
+        assert!(page.extraction_quality.is_some());
+        let items = parse_html(html.as_bytes()).unwrap();
+        assert_eq!(items[0].attributes["clean_version"], content_clean::CLEAN_VERSION);
+        assert!(items[0].attributes["extraction_quality"].is_number());
     }
 
     #[test]
