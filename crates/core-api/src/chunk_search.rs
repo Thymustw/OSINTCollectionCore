@@ -60,6 +60,9 @@ pub enum Retrieval {
     Chunk,
     /// 文件向量（`osint-documents`，ml-commons）。
     Document,
+    /// 只有 `/search/hybrid`：BM25、文件向量、段落向量三路 RRF（兩條向量路各分一半 `vector_weight`）。
+    /// `/search/semantic` 收到會回 400。
+    Fused,
 }
 
 /// 啟動時組好的段落檢索狀態。`None`（在 [`AppState::chunk_search`]）代表沒有段落路，
@@ -230,6 +233,39 @@ pub(crate) async fn vector_leg(
     let mut leg = document_leg(semantic, query, language, want_docs).await?;
     leg.degraded_reason = degraded_reason;
     Ok(leg)
+}
+
+/// 三路融合用：只跑段落路、不退回文件路（文件路由呼叫端另外跑）。
+/// 計數器與 [`vector_leg`] 共用，降級原因照樣記。
+pub(crate) async fn chunk_leg_only(
+    state: &AppState,
+    semantic: &SemanticSearchState,
+    query: &str,
+    want_docs: u32,
+) -> Result<Result<VectorLeg, DegradeReason>, ApiError> {
+    state.metrics.inc("osint_chunk_search_requests_total", 1);
+    let result = match state.chunk_search.as_deref() {
+        None => Err(DegradeReason::NotConfigured),
+        Some(chunk_state) => chunk_leg(state, semantic, chunk_state, query, want_docs).await?,
+    };
+    if let Err(reason) = result {
+        state.metrics.inc("osint_chunk_search_degraded_total", 1);
+        state.metrics.inc(
+            &format!("osint_chunk_search_degraded_{}_total", reason.as_str()),
+            1,
+        );
+    }
+    Ok(result)
+}
+
+/// 文件向量路（給三路融合直接呼叫）。
+pub(crate) async fn document_leg_only(
+    semantic: &SemanticSearchState,
+    query: &str,
+    language: Option<&str>,
+    want_docs: u32,
+) -> Result<VectorLeg, ApiError> {
+    document_leg(semantic, query, language, want_docs).await
 }
 
 /// 段落路。外層 `Result` 是「文件 metadata 回查失敗」這種該照實回錯的錯誤；

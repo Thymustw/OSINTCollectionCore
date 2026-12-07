@@ -385,8 +385,43 @@ async fn run_case(stack: &Stack, idx: &Indices) -> Result<(), String> {
         ));
     }
 
+    // 3b) hybrid retrieval=fused：三路融合，每筆都有 chunk_rank 欄位（沒命中是 null），ransom-doc 帶 c1。
+    let mut fused_query = query.clone();
+    fused_query["retrieval"] = json!("fused");
+    let (status, body) = post(&app, &token, "/api/v1/search/hybrid", fused_query.clone()).await;
+    if status != StatusCode::OK || body["retrieval"] != "fused" || !body["degraded_reason"].is_null() {
+        return Err(format!("fused 應 200、retrieval=fused、未降級：{status} {body}"));
+    }
+    let hits = body["hits"].as_array().cloned().unwrap_or_default();
+    if hits.is_empty() || hits.iter().any(|h| h.get("chunk_rank").is_none()) {
+        return Err(format!("fused 每筆都要有 chunk_rank 欄位：{body}"));
+    }
+    let ransom = hits
+        .iter()
+        .find(|h| h["document_id"] == "ransom-doc")
+        .ok_or_else(|| format!("fused 找不到 ransom-doc：{body}"))?;
+    if ransom["chunk_rank"] != 1 || ransom["chunk"]["chunk_id"] != "ransom-doc-c1" {
+        return Err(format!("fused 的 ransom-doc 應 chunk_rank 1 並帶 c1：{ransom}"));
+    }
+
+    // 3c) semantic 不接受 fused：400，不是靜默改走別條路。
+    let (status, body) = post(&app, &token, "/api/v1/search/semantic", fused_query.clone()).await;
+    if status != StatusCode::BAD_REQUEST {
+        return Err(format!("semantic 收到 fused 應 400，實際 {status} {body}"));
+    }
+
     // 4) 推論服務不在（連不上的埠）：200＋降級成文件路，不是 5xx。
     let (dead, token) = build_api(stack, idx, "http://127.0.0.1:9", true);
+    // 4a) fused 也一樣降級成兩路（BM25＋文件向量），不帶 chunk_rank。
+    let (status, body) = post(&dead, &token, "/api/v1/search/hybrid", fused_query).await;
+    if status != StatusCode::OK
+        || body["retrieval"] != "document"
+        || body["degraded_reason"] != "inference_unavailable"
+        || body["hits"].as_array().is_none_or(Vec::is_empty)
+        || body["hits"][0].get("chunk_rank").is_some()
+    {
+        return Err(format!("fused 推論不在時應降級成兩路、不帶 chunk_rank：{status} {body}"));
+    }
     for uri in ["/api/v1/search/semantic", "/api/v1/search/hybrid"] {
         let (status, body) = post(&dead, &token, uri, query.clone()).await;
         if status != StatusCode::OK {

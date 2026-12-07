@@ -32,9 +32,11 @@ use core_config::HybridSearchSection;
 use core_security::{Permission, Principal};
 use indexer::schema;
 use indexer::search::{self as indexer_search, DEFAULT_LIMIT, MAX_LIMIT, SearchRequest};
-use storage_core::{SearchHit, SearchStore};
+use storage_core::{SearchHit, SearchStore, StructuredSearch};
 
-use crate::chunk_search::{DegradeReason, MatchedChunk, Retrieval, Route, vector_leg};
+use crate::chunk_search::{
+    DegradeReason, MatchedChunk, Retrieval, Route, chunk_leg_only, document_leg_only, vector_leg,
+};
 use crate::error::ApiError;
 use crate::semantic_search::{reject_empty_query, source_date, source_text};
 use crate::state::AppState;
@@ -86,7 +88,11 @@ pub struct HybridSearchHit {
     pub published_at: Option<DateTime<Utc>>,
     pub fused_score: f64,
     pub bm25_rank: Option<u32>,
+    /// 向量訊號的排名。`retrieval: "fused"` 時是**文件向量**那一路的排名。
     pub vector_rank: Option<u32>,
+    /// 只有 `retrieval: "fused"`：段落向量那一路的排名（沒命中是 `null`）。其他模式省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_rank: Option<Option<u32>>,
     /// 向量訊號走段落路且這份文件有被段落命中時，分數最高的那一段。其他情況省略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk: Option<MatchedChunk>,
@@ -187,6 +193,59 @@ pub fn fuse_ranks(
     fused
 }
 
+/// 三路 RRF（`retrieval: "fused"`）的一筆結果：`(id, score, bm25_rank, document_vector_rank, chunk_rank)`。
+pub type FusedRow = (String, f64, Option<u32>, Option<u32>, Option<u32>);
+
+/// 三路 RRF：BM25、文件向量、段落向量。兩條向量路各分一半 `vector_weight`，
+/// 讓「向量訊號」的總權重與兩路融合時相同，不會因為多一路就壓過 BM25。
+///
+/// 依據（2026-12-01 離線模擬，同 API 取三條清單在 Python 融合）：
+///
+/// | 題組 | 現行兩路 R@5／MRR | 三路（向量各 0.5）R@5／MRR |
+/// |---|---|---|
+/// | v0 關鍵字 | 0.87／0.835 | 0.87／0.832 |
+/// | v0 問句 | 0.77／0.715 | 0.79／0.774 |
+/// | OSINT 關鍵字 | 0.61／0.460 | 0.66／0.461 |
+/// | OSINT 問句 | 0.47／0.335 | 0.45／0.339 |
+///
+/// 有升有降、幅度在題數小的雜訊範圍內，所以是**可選模式、不是預設**。
+#[must_use]
+pub fn fuse_three(
+    bm25: &[String],
+    doc_vector: &[String],
+    chunk_vector: &[String],
+    bm25_weight: f64,
+    vector_weight: f64,
+) -> Vec<FusedRow> {
+    fn first_ranks(ids: &[String]) -> HashMap<&str, u32> {
+        let mut out = HashMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            out.entry(id.as_str())
+                .or_insert(u32::try_from(i + 1).unwrap_or(u32::MAX));
+        }
+        out
+    }
+    let (b, d, c) = (
+        first_ranks(bm25),
+        first_ranks(doc_vector),
+        first_ranks(chunk_vector),
+    );
+    let half = vector_weight / 2.0;
+    let term = |w: f64, r: Option<u32>| r.map_or(0.0, |r| w / (RRF_K + f64::from(r)));
+    let ids: std::collections::HashSet<&str> =
+        b.keys().chain(d.keys()).chain(c.keys()).copied().collect();
+    let mut fused: Vec<FusedRow> = ids
+        .into_iter()
+        .map(|id| {
+            let (br, dr, cr) = (b.get(id).copied(), d.get(id).copied(), c.get(id).copied());
+            let score = term(bm25_weight, br) + term(half, dr) + term(half, cr);
+            (id.to_string(), score, br, dr, cr)
+        })
+        .collect();
+    fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    fused
+}
+
 /// 缺哪一邊時的 503 訊息。抽出來是為了不靠真實 OpenSearch 就能測三種組合。
 #[must_use]
 pub(crate) fn hybrid_unavailable_message(
@@ -256,6 +315,7 @@ fn to_hit(
         fused_score,
         bm25_rank,
         vector_rank,
+        chunk_rank: None,
         chunk,
     }
 }
@@ -286,6 +346,12 @@ pub async fn hybrid_search(
             lexical_variants: search_state.lexical_variants,
         },
     )?;
+
+    if request.retrieval == Some(Retrieval::Fused) {
+        return fused_search(&state, semantic_state, search_state, bm25_query, &request, limit, pool)
+            .await
+            .map(Json);
+    }
 
     let started = Instant::now();
     let (bm25_hits, vector_leg) = tokio::join!(
@@ -344,6 +410,102 @@ pub async fn hybrid_search(
     }))
 }
 
+/// `retrieval: "fused"`：BM25、文件向量、段落向量三路同時跑，[`fuse_three`] 融合。
+///
+/// 段落路降級時退回一般兩路融合（BM25＋文件向量，向量權重全給文件路），
+/// 回應 `retrieval: "document"` 並帶 `degraded_reason`——與其他模式的降級語意一致。
+#[allow(clippy::too_many_arguments)]
+async fn fused_search(
+    state: &AppState,
+    semantic_state: &crate::state::SharedSemanticSearchState,
+    search_state: &crate::state::SharedSearchState,
+    bm25_query: StructuredSearch,
+    request: &HybridSearchRequest,
+    limit: u32,
+    pool: u32,
+) -> Result<HybridSearchResponse, ApiError> {
+    let started = Instant::now();
+    let (bm25_hits, doc_leg, chunk_leg) = tokio::join!(
+        search_state.store.search(bm25_query),
+        document_leg_only(semantic_state, &request.query, request.language.as_deref(), pool),
+        chunk_leg_only(state, semantic_state, &request.query, pool),
+    );
+    let bm25_hits = bm25_hits?;
+    let doc_leg = doc_leg?;
+    let chunk_leg = chunk_leg?;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    state.metrics.inc("osint_hybrid_search_requests_total", 1);
+    state
+        .metrics
+        .inc("osint_hybrid_search_latency_ms_sum", elapsed_ms);
+    state.metrics.inc("osint_hybrid_search_latency_count", 1);
+    state.metrics.inc("osint_hybrid_search_fused_requests_total", 1);
+    state
+        .metrics
+        .inc("osint_hybrid_search_fused_latency_ms_sum", elapsed_ms);
+
+    let ids = |hits: &[SearchHit]| hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+    let bm25_ids = ids(&bm25_hits.hits);
+    let doc_ids = ids(&doc_leg.hits);
+    let weights = &state.hybrid_weights;
+
+    let mut sources: HashMap<String, &SearchHit> = HashMap::new();
+    let chunk_hits: &[SearchHit] = chunk_leg.as_ref().map_or(&[], |l| l.hits.as_slice());
+    for hit in bm25_hits
+        .hits
+        .iter()
+        .chain(doc_leg.hits.iter())
+        .chain(chunk_hits.iter())
+    {
+        if !hit.source.is_null() {
+            sources.entry(hit.id.clone()).or_insert(hit);
+        }
+    }
+
+    let (hits, retrieval, degraded_reason) = match &chunk_leg {
+        Ok(chunk_leg) => {
+            let fused = fuse_three(
+                &bm25_ids,
+                &doc_ids,
+                &ids(&chunk_leg.hits),
+                weights.bm25_weight,
+                weights.vector_weight,
+            );
+            let hits = fused
+                .into_iter()
+                .take(limit as usize)
+                .map(|(id, score, bm25_rank, doc_rank, chunk_rank)| {
+                    let source = sources.get(&id).map(|h| &h.source);
+                    let chunk = chunk_leg.chunks.get(&id).cloned();
+                    let mut hit = to_hit(&id, score, bm25_rank, doc_rank, source, chunk);
+                    hit.chunk_rank = Some(chunk_rank);
+                    hit
+                })
+                .collect();
+            (hits, Retrieval::Fused, None)
+        }
+        Err(reason) => {
+            let fused = fuse_ranks(&bm25_ids, &doc_ids, weights.bm25_weight, weights.vector_weight);
+            let hits = fused
+                .into_iter()
+                .take(limit as usize)
+                .map(|(id, score, bm25_rank, vector_rank)| {
+                    let source = sources.get(&id).map(|h| &h.source);
+                    to_hit(&id, score, bm25_rank, vector_rank, source, None)
+                })
+                .collect();
+            (hits, Retrieval::Document, Some(reason.as_str()))
+        }
+    };
+
+    Ok(HybridSearchResponse {
+        hits,
+        retrieval,
+        degraded_reason,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +541,43 @@ mod tests {
             fused[0].1,
             fused[1].1
         );
+    }
+
+    #[test]
+    fn fuse_three_splits_vector_weight_between_the_two_vector_legs() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let fused = fuse_three(&s(&["a", "b"]), &s(&["b"]), &s(&["c", "b"]), 1.0, 1.0);
+        let get = |id: &str| fused.iter().find(|r| r.0 == id).unwrap().clone();
+        // b：BM25 第 2、文件向量第 1、段落第 2。
+        let b = get("b");
+        let expect_b = 1.0 / 62.0 + 0.5 / 61.0 + 0.5 / 62.0;
+        assert!((b.1 - expect_b).abs() < 1e-12, "{b:?}");
+        assert_eq!((b.2, b.3, b.4), (Some(2), Some(1), Some(2)));
+        // c 只在段落路：權重是一半，不能因為多一路就跟 BM25 第 1 一樣重。
+        let c = get("c");
+        assert!((c.1 - 0.5 / 61.0).abs() < 1e-12);
+        assert_eq!((c.2, c.3, c.4), (None, None, Some(1)));
+        assert_eq!(fused[0].0, "b", "三路都命中的排第一：{fused:?}");
+    }
+
+    #[test]
+    fn fuse_three_with_empty_chunk_leg_equals_two_way_at_half_vector_weight() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let three = fuse_three(&s(&["a", "b"]), &s(&["b", "c"]), &[], 1.0, 1.0);
+        let two = fuse_ranks(&s(&["a", "b"]), &s(&["b", "c"]), 1.0, 0.5);
+        let three: Vec<_> = three.iter().map(|r| (r.0.clone(), r.1)).collect();
+        let two: Vec<_> = two.iter().map(|r| (r.0.clone(), r.1)).collect();
+        assert_eq!(three, two);
+    }
+
+    #[test]
+    fn chunk_rank_is_omitted_outside_fused_mode_and_null_when_missed() {
+        let mut hit = to_hit("d", 0.1, Some(1), None, None, None);
+        let json = serde_json::to_value(&hit).unwrap();
+        assert!(json.get("chunk_rank").is_none(), "{json}");
+        hit.chunk_rank = Some(None);
+        let json = serde_json::to_value(&hit).unwrap();
+        assert!(json["chunk_rank"].is_null() && json.get("chunk_rank").is_some(), "{json}");
     }
 
     #[test]

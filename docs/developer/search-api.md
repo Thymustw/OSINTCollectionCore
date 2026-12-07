@@ -250,6 +250,8 @@ indexer 從沒跑過時 OpenSearch 會回 404。那不是伺服器錯誤，而�
 | `osint_semantic_search_requests_total` | 語意搜尋請求數（`POST /search/semantic`） |
 | `osint_semantic_search_latency_ms_sum` / `_count` | 語意搜尋延遲（含 ml-commons 推論）。**獨立計**，不灌進上面的 BM25 histogram |
 | `osint_hybrid_search_requests_total` | hybrid 搜尋請求數（`POST /search/hybrid`） |
+| `osint_hybrid_search_fused_requests_total` | 其中 `retrieval: "fused"` 的請求數（含降級成兩路的） |
+| `osint_hybrid_search_fused_latency_ms_sum` | fused 請求總延遲（除以上一列得平均） |
 | `osint_hybrid_search_latency_ms_sum` / `_count` | hybrid 延遲（BM25 + embed + k-NN，並行）。獨立計 |
 | `osint_chunk_search_requests_total` | 要求走段落路的次數（semantic 與 hybrid 合計） |
 | `osint_chunk_search_inference_ms_sum` / `_count` | 段落路查詢向量的推論耗時（osint-inference） |
@@ -310,6 +312,34 @@ DEPLOYED，CI 沒有）；改到這裡要在本機跑 `cargo nextest run -p core
 
 **因此預設值分路由**：`semantic_default = true`、`hybrid_default = false`。hybrid 走段落要請求帶
 `"retrieval": "chunk"`。題數小（OSINT 可回答 38 題，單題 2.6 個百分點），結論只在這兩個題組上成立。
+
+### 三路融合 `retrieval: "fused"`（2026-12-01，可選）
+
+`search_hybrid::fuse_three`：BM25（`bm25_weight`）＋文件向量（`vector_weight/2`）＋段落向量（`vector_weight/2`）。
+向量權重對半分，是為了讓「向量訊號」總權重與兩路時相同，不會因為多一路就壓過 BM25。三路用 `tokio::join!` 並行；
+段落路走 `chunk_leg_only`（不自己退回文件路），失敗時整個請求退回 `fuse_ranks` 兩路，回應 `retrieval: "document"`。
+`chunk_rank` 型別是 `Option<Option<u32>>`：非 fused 模式省略欄位，fused 模式沒命中是 `null`——既有回應形狀不變。
+Metrics：`osint_hybrid_search_fused_requests_total`、`osint_hybrid_search_fused_latency_ms_sum`（另外也計入一般 hybrid 計數）。
+
+**為什麼不做使用者原本提的「分數低於門檻自動切段落、比分數取高者」**：兩條向量路分數尺度不同
+（英文文件路 MiniLM `1/(1+l2)` top1 中位約 0.54，段落 e5 cosine 約 0.93），直接比高低幾乎全選段落路；
+門檻切換在中文子集上，0.93 ≈ 文件路、0.95 ≈ 段落路，沒有任何門檻在兩題組同時勝出，題數小定門檻是過擬合。
+
+**實測**（同一 API、同一題組 hybrid limit 10，每題三種模式各打一次、交錯順序；開發環境，0 次降級）：
+
+| 題組 | 模式 | 問句 R@5 / R@10 / MRR | 關鍵字 R@5 / R@10 / MRR | 延遲中位 / P95 |
+|---|---|---|---|---|
+| v0 | document | 0.76 / 0.79 / 0.700 | 0.87 / 0.90 / 0.832 | 174 / 303 ms |
+| v0 | chunk | **0.83 / 0.84 / 0.797** | **0.90 / 0.93** / 0.815 | **131 / 147 ms** |
+| v0 | fused | 0.80 / 0.81 / 0.772 | 0.87 / 0.91 / 0.830 | 285 / 408 ms |
+| OSINT | document | **0.45** / 0.50 / **0.326** | 0.58 / **0.71** / 0.457 | 261 / 298 ms |
+| OSINT | chunk | 0.39 / **0.61** / 0.325 | 0.50 / 0.68 / 0.427 | **130 / 150 ms** |
+| OSINT | fused | 0.42 / 0.50 / 0.310 | **0.63** / 0.68 / 0.457 | 285 / 387 ms |
+
+- 沒有一個模式在四組都最好；fused 只在 OSINT 關鍵字 R@5 最高，OSINT 問句反而比 document 差一題。
+- **離線模擬（Python 融合）與實測不完全一致**：模擬 OSINT 問句 fused R@5 0.45，實測 0.42。差一題，未追原因。
+- fused 延遲是 chunk 路的 2 倍以上：總時間取決於較慢的文件向量路（ml-commons），P95 408 ms 的來源未查。
+- 段落路延遲比文件路低，推測是 osint-inference（ONNX）比 ml-commons 推論快（未拆解驗證）。
 
 ## 相關文件
 

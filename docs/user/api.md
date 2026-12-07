@@ -333,6 +333,11 @@ curl -s $API/search/hybrid \
 預設不開，是因為 2026-11-30 評估在 OSINT 題組上 hybrid 走段落反而變差（問句 R@5 0.47→0.39、
 關鍵字 R@5 0.61→0.53），細節見 `docs/developer/search-api.md`「段落檢索」。
 
+`"retrieval": "fused"`（只有 hybrid）：BM25、文件向量、段落向量**三路**一起融合，兩條向量路各分一半
+`vector_weight`。每筆多一個 `chunk_rank`（段落那一路的排名，沒命中是 `null`），`vector_rank` 是文件向量那一路。
+推論服務不在時降級成一般兩路融合：回應 `retrieval: "document"`＋`degraded_reason`，不帶 `chunk_rank`。
+`/search/semantic` 收到 `fused` 回 400。**可選，不是預設**：實測有升有降，延遲較高（見 developer 文件）。
+
 V0.2 **只有兩個訊號真的有算**：`[search_hybrid].bm25_weight` 與
 `vector_weight`（預設都是 1.0）。另外四個
 （`entity_match_weight`／`recency_weight`／`source_score_weight`／

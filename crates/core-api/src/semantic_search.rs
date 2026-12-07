@@ -229,6 +229,12 @@ pub async fn semantic_search(
     // 空 query 是呼叫端的錯，不該等 ml-commons 接上才回 400——否則本機沒部署
     // 模型時，打錯的請求一律看起來像後端沒接上。
     reject_empty_query(&request.query)?;
+    if request.retrieval == Some(Retrieval::Fused) {
+        return Err(ApiError::bad_request(
+            "retrieval=\"fused\" 只用於 POST /api/v1/search/hybrid（要有 BM25 那一路才能三路融合）。\
+             語意搜尋請用 \"chunk\" 或 \"document\"，或省略",
+        ));
+    }
     let search_state = semantic_or_unavailable(&state)?;
 
     let limit = request.effective_limit();
