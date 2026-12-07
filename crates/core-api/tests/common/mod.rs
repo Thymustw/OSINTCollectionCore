@@ -91,6 +91,7 @@ pub fn test_app_with_backends(
         graph: None,
         graph_projection: None,
         chunks: None.into(),
+        cooccurrence: None,
         import: None,
         // 不接 OpenSearch／ml-commons：`POST /api/v1/search` 與
         // `POST /api/v1/search/semantic` 回 503。

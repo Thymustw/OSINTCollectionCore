@@ -100,7 +100,7 @@ Redpanda 上共有 29 個主題（topic）。以下按功能分類，並標明�
 | `object.created` | — | — |
 | `object.updated` | — | — |
 | `dedup.completed` | osint-deduplicator | osint-entity-worker、osint-chunk-worker |
-| `entity.extracted` | osint-entity-worker | osint-indexer、osint-embedding-worker |
+| `entity.extracted` | osint-entity-worker | osint-indexer、osint-embedding-worker、osint-cooccurrence-worker |
 | `search.index.requested` | — | — |
 | `search.index.completed` | osint-indexer | — |
 | `job.dispatched` | osint-api（`JobService::dispatch`） | osint-graph-worker（`graph_rebuild`）、osint-stix-worker（`stix_import`/`stix_export`） |
@@ -152,7 +152,7 @@ Redpanda 上共有 29 個主題（topic）。以下按功能分類，並標明�
 
 | 主題 | 生產者 | 消費者 |
 |---|---|---|
-| `document.chunked` | osint-chunk-worker（段落有變更才發；重送同一份文件、段落沒變不發） | osint-chunk-embedder（只取文件 id，段落從 PostgreSQL 重讀，向量寫進 OpenSearch `osint-chunks`） |
+| `document.chunked` | osint-chunk-worker（段落有變更才發；重送同一份文件、段落沒變不發） | osint-chunk-embedder（只取文件 id，段落從 PostgreSQL 重讀，向量寫進 OpenSearch `osint-chunks`）、osint-cooccurrence-worker（與 `entity.extracted` 合流：兩邊都完成才計算段落共現） |
 
 ---
 

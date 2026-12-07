@@ -123,7 +123,7 @@ async fn dedup_completed_to_document_chunked() {
     assert_eq!(envelope.event_type, "document.chunked");
     assert_eq!(envelope.payload["chunk_count"], json!(chunk_count));
     assert_eq!(envelope.payload["strategy"], json!("fixed"));
-    assert_eq!(envelope.payload["strategy_version"], json!(1));
+    assert_eq!(envelope.payload["strategy_version"], json!(2));
     let ids: Vec<Uuid> = serde_json::from_value(envelope.payload["chunk_ids"].clone()).unwrap();
     assert_eq!(ids, stored.iter().map(|c| c.id).collect::<Vec<_>>());
 

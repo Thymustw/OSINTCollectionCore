@@ -62,7 +62,7 @@ make compose-ps-full      # 看狀態
 make compose-down-full    # 停掉
 ```
 
-十三個應用服務在 compose 裡標了 `profiles: ["app"]`，**預設不啟動**。
+十四個應用服務在 compose 裡標了 `profiles: ["app"]`，**預設不啟動**。
 `make compose-up`／`make compose-down`／CI 的 integration-test 行為完全不變
 （它們不帶 `--profile app`，所以不會被迫先 build image）。
 
@@ -81,13 +81,14 @@ make compose-down-full    # 停掉
 | osint-chunk-worker | `osint-core/osint-chunk-worker:0.1.0` | 18090 | 同上 |
 | osint-inference | `osint-core/osint-inference:0.1.0` | `127.0.0.1:18091` | 同上（Python 服務，見 `services/inference/README.md`） |
 | osint-chunk-embedder | `osint-core/osint-chunk-embedder:0.1.0` | 18092 | 同上；`/ready` 含推論服務檢查 |
+| osint-cooccurrence-worker | `osint-core/osint-cooccurrence-worker:0.1.0` | 18093 | 同上 |
 
-⚠️ 容器版與 `cargo run` 版**不能同時跑**，兩者搶同一組 18080–18092。
+⚠️ 容器版與 `cargo run` 版**不能同時跑**，兩者搶同一組 18080–18093。
 
 ### Docker log 輪替（2026-10-13 collector 75 GB 事故）
 
-`docker/docker-compose.yml` 用 YAML anchor `x-osint-logging` 套到全部 19 個服務
-（基礎設施 6 + 應用 13）：
+`docker/docker-compose.yml` 用 YAML anchor `x-osint-logging` 套到全部 20 個服務
+（基礎設施 6 + 應用 14）：
 
 ```yaml
 x-osint-logging: &osint-logging
@@ -395,18 +396,26 @@ import_e2e、search_api_e2e、deduplicator／entity-worker／normalizer 的 e2e�
 
 ```bash
 # 只停應用服務，基礎設施（postgres、opensearch…）照常
+# osint-inference 不要停（chunk-embedder 的 e2e 打真的推論服務）
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.dev.yml --profile app stop \
   osint-api osint-collector osint-normalizer osint-deduplicator osint-entity-worker \
-  osint-indexer osint-graph-worker osint-embedding-worker osint-stix-worker osint-discovery-worker
+  osint-indexer osint-graph-worker osint-embedding-worker osint-stix-worker osint-discovery-worker \
+  osint-chunk-worker osint-chunk-embedder osint-cooccurrence-worker
 
 cargo test --workspace
 
-make compose-up-full   # 測完再起回來
+# 測完再起回來。只起原本就在跑的容器、不重建 image 用 start；要重建才用 make compose-up-full
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.dev.yml --profile app start \
+  osint-api osint-normalizer osint-deduplicator osint-entity-worker osint-indexer \
+  osint-graph-worker osint-embedding-worker osint-stix-worker osint-discovery-worker \
+  osint-chunk-worker osint-chunk-embedder osint-cooccurrence-worker
 ```
 
-這份清單是 2026-10-06 的十個服務。之後加入的 `osint-chunk-worker`／`osint-chunk-embedder` 的 e2e 用一次性 topic
-namespace（`TestTopics`），容器開著是否會干擾其他測試未重新驗證。**`osint-inference` 不要停**：
+最初的清單是 2026-10-06 的十個服務；2026-12-07 補上 `osint-chunk-worker`／`osint-chunk-embedder`／
+`osint-cooccurrence-worker`。這三個的 e2e 用一次性 topic namespace（`TestTopics`）與一次性 DB，
+容器開著是否會干擾其他測試未重新驗證，保守起見一起停。**`osint-inference` 不要停**：
 chunk-embedder 的 e2e 打的是真的推論服務。
+`osint-cooccurrence-worker` 還沒建過 image 時 `stop`／`start` 會略過它，不影響。
 
 `core-events::redpanda_roundtrip` 在本機會因 `MessageTimedOut` 失敗，與容器開關無關，是既有的
 環境問題（見 `docs/KNOWN_GAPS.md` §14）。
@@ -629,6 +638,17 @@ curl -s http://127.0.0.1:18092/ready   # postgres、opensearch、inference 三�
 推論服務沒起來時 embedder 不會結束，而是退避重試（`osint_chunk_embed_retries_total` 上升）。
 設定在 `config/default.toml` 的 `[chunk_worker]`／`[chunk_embedder]`。
 細節：`docs/developer/chunk-worker.md`、`docs/developer/chunk-embedder.md`、`services/inference/README.md`。
+
+## Cooccurrence worker（ADR-016 D9 M3）
+
+```bash
+make run-cooccurrence-worker  # 訂閱 entity.extracted＋document.chunked → chunk_entities／entity_cooccurrences（health 18093）
+make rebuild-cooccurrence     # 重算全部有段落文件的對應（第一次部署、merge 後、規則或 K 改了之後）
+cargo test -p cooccurrence-worker   # e2e 需要本機 Postgres、Redpanda（一次性 DB＋一次性 topic）
+```
+
+只需要 Postgres 與 Redpanda。設定在 `config/default.toml` 的 `[cooccurrence_worker]`。
+對帳：`GET /api/v1/ops/cooccurrence`。細節：`docs/developer/cooccurrence.md` 的 M3 一節。
 
 ## Failure／recovery 測試（會真的停掉 Docker 服務）
 

@@ -919,6 +919,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cooccurrence-worker"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "cooccurrence",
+ "core-config",
+ "core-events",
+ "core-model",
+ "core-observability",
+ "serde_json",
+ "storage-core",
+ "storage-postgres",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "core-api"
 version = "0.1.0"
 dependencies = [

@@ -72,8 +72,10 @@ impl Strategy {
 
     #[must_use]
     pub fn version(self) -> u32 {
+        // 2（2026-12-07）：斷句不把英文縮寫當句尾（KNOWN_GAPS §30）。斷句規則屬於「所有策略都要升」的項目
+        // （docs/developer/chunker.md「版本」），即使 whole／record 只在超過上限 fallback 到 pack 時才用到斷句。
         match self {
-            Self::Whole | Self::Record | Self::Fixed | Self::Semantic => 1,
+            Self::Whole | Self::Record | Self::Fixed | Self::Semantic => 2,
         }
     }
 }

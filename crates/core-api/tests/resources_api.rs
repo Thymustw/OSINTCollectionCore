@@ -55,6 +55,7 @@ fn read_paths() -> Vec<String> {
         "/api/v1/ops/connectors".into(),
         "/api/v1/ops/graph".into(),
         "/api/v1/ops/chunks".into(),
+        "/api/v1/ops/cooccurrence".into(),
         "/api/v1/ops/discovery".into(),
         format!("/api/v1/graph/entities/{id}/neighbors"),
         format!("/api/v1/graph/entities/{id}/relationships"),
@@ -268,6 +269,11 @@ async fn viewer_may_read_and_gets_503_without_a_store() {
             assert!(
                 message.contains("PostgreSQL") && message.contains("OpenSearch"),
                 "段落對帳 503 訊息要講 PostgreSQL／OpenSearch：{body}"
+            );
+        } else if path == "/api/v1/ops/cooccurrence" {
+            assert!(
+                message.contains("PostgreSQL") && message.contains("DATABASE_URL"),
+                "共現對帳 503 訊息要講 PostgreSQL／DATABASE_URL：{body}"
             );
         } else if path.starts_with("/api/v1/graph/") || path == "/api/v1/ops/graph" {
             assert!(
@@ -534,6 +540,7 @@ async fn ops_endpoints_are_not_public() {
         "/api/v1/ops/metrics",
         "/api/v1/ops/graph",
         "/api/v1/ops/chunks",
+        "/api/v1/ops/cooccurrence",
         "/api/v1/ops/discovery",
     ] {
         let (status, _) = send(&app, get(path, None)).await;

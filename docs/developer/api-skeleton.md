@@ -75,6 +75,7 @@ token 管理是 admin only**。角色是嚴格超集（admin ⊃ operator ⊃ vi
 | POST | `/api/v1/ops/jobs/purge` | admin | 200／422／503 | 清除終態 job。`{}` 套用 `[retention.jobs]`；自訂需同時給 `job_type`、`statuses`、`older_than_days`。`dry_run` 只計數。非終態 422。稽核 `jobs.purge` |
 | GET | `/api/v1/ops/graph` | viewer | 200／503 | 圖投影 lag／rebuild。沒接 Neo4j 回 503 |
 | GET | `/api/v1/ops/chunks` | viewer | 200／503 | 段落表對段落向量 index（`osint-chunks`）的計數對帳。沒接 Postgres 或 OpenSearch 回 503 |
+| GET | `/api/v1/ops/cooccurrence` | viewer | 200／503 | 段落共現對帳（`CooccurrenceStats` 全部欄位，含 `merged_entity_refs`、`unmapped_ready_documents`）。沒接 Postgres 回 503 |
 | GET | `/api/v1/ops/failed-events` | viewer | 200／503 | 永久失敗事件清單（ADR-008）。`?topic=`、`?unreplayed_only=`、`?cursor=`、`?limit=`。沒接 Postgres 回 503 |
 | POST | `/api/v1/ops/failed-events/{id}/replay` | operator | 200／404／500／503 | 把失敗事件的原始 envelope 重發回原 topic 並標記已重放。envelope 壞掉回 500，broker 不可用回 503 |
 | GET | `/api/v1/ops/discovery` | viewer | 200／503 | AI/Discovery 讀側子集（含今天有用量的 collection）。沒接 Postgres 回 503 |
@@ -569,6 +570,7 @@ curl -s "http://127.0.0.1:18080/api/v1/entities/$ENTITY_ID/timeline?limit=20" \
 | `/api/v1/ops/failed-events` | viewer+ | 有哪些**事件**永久失敗（ADR-008，跟上面的 Job 層級是兩回事） |
 | `/api/v1/ops/graph` | viewer+ | 圖投影 lag 與 rebuild 狀態 |
 | `/api/v1/ops/chunks` | viewer+ | 段落向量有沒有跟上段落表（缺幾筆、多幾筆） |
+| `/api/v1/ops/cooccurrence` | viewer+ | 段落共現有沒有跟上（就緒未對應、merge 後過時對應、孤兒對應） |
 | `/api/v1/ops/discovery` | viewer+ | AI 並發上限設定值、Candidate backlog 近似計數、最近 AI Run、今天有用量的 collection |
 
 Redis／Redpanda 刻意**不放進 `/ready`**：API 自己不需要它們，
@@ -687,11 +689,12 @@ SPEC §31 的 "queue summary"。viewer 以上。
 列出的 group（`queue_bindings`，`crates/core-api/src/main.rs`）：normalizer（`raw.collected`）、
 deduplicator（`object.normalized`）、entity-worker（`dedup.completed`）、indexer（`entity.extracted`）、
 chunk-worker（`osint-chunk-worker`，`dedup.completed`）、chunk-embedder（`osint-chunk-embedder`，`document.chunked`）、
+cooccurrence-worker（`osint-cooccurrence-worker`，`entity.extracted` 與 `document.chunked` 各一筆，同一個 group）、
 embedding-worker（`entity.extracted`）、graph-worker（`relationship.changed` 與 `job.dispatched` 各一筆，同一個 group）、
-stix-worker（`job.dispatched`）、discovery-worker（`job.dispatched`），共 11 筆（2026-12-07 補上後四個 worker）。
+stix-worker（`job.dispatched`）、discovery-worker（`job.dispatched`），共 13 筆（2026-12-07 補上後四個 worker，同日再加 cooccurrence-worker 兩筆）。
 group 名稱讀各服務的 `consumer_group` 設定，topic 寫死。`job.dispatched` 的三筆是三個不同 group，lag 互不相干。
 
-- **11 筆平行查**（每筆一個 `spawn_blocking`）。2026-12-07 實測：正常 0.25 秒；Redpanda 停掉時 3.1 秒回 200、
+- **全部平行查**（每筆一個 `spawn_blocking`；目前 13 筆，下面的實測是 11 筆時量的）。2026-12-07 實測：正常 0.25 秒；Redpanda 停掉時 3.1 秒回 200、
   11 筆都帶 `error`、`complete: false`。逐筆查的話是 11 × 3 秒 ≈ 33 秒（推算），會超過 router 的 30 秒逾時。
 - 查 lag 失敗的錯誤是 `EventError::LagProbe`（「查詢 consumer lag 失敗」）。舊版借用 `Commit`，
   顯示「提交 consumer offset 失敗」，但這條路徑不提交任何東西。
@@ -787,6 +790,27 @@ OpenSearch 段落向量 index（投影）的計數比對。
 - 消費落後（lag）不在這裡，看 `GET /ops/queues` 的 `chunk-embedder` 列。
 
 細節見 `docs/developer/chunk-embedder.md`。
+
+## `GET /ops/cooccurrence`（段落共現對帳，ADR-016 D9 M3）
+
+viewer 以上。唯讀、不寫稽核。回 `storage_core::CooccurrenceStats` 全部欄位，只依賴 PostgreSQL：
+`AppState.cooccurrence` 是 `Option<Arc<CooccurrenceOpsState>>`（不是 `Late`），因為 Postgres 在 `osint-api`
+啟動時已重試連上；`None` 只出現在沒接 Postgres 的測試組裝，此時只有這條路由回 503。
+
+```json
+{
+  "mapped_documents": 6098,
+  "chunk_entities": 6067,
+  "pairs": 1798,
+  "orphan_chunk_entities": 0,
+  "skipped_chunks": 0,
+  "merged_entity_refs": 0,
+  "unmapped_ready_documents": 0
+}
+```
+
+（數字只是格式示意。）各欄位意義與「不為 0 時要做什麼」見 `docs/developer/cooccurrence.md` 的 M3 一節。
+消費落後看 `GET /ops/queues` 的 `cooccurrence-worker` 兩列。
 
 ## `GET /ops/dlq`（失敗紀錄）
 
@@ -975,6 +999,7 @@ Phase 6b 另外加了三個欄位：
 | `backends_missing` | `Vec<&'static str>` | **沒接上**（因此不在 `backends` 裡）的後端名稱 |
 | `object_bucket` | `String` | `GET /raw/{id}?body=true` 用來把 `s3://{bucket}/{key}` 形式的 `storage_path` 還原成物件 key；沒接物件儲存時是空字串 |
 | `chunks` | `Option<SharedChunkOps>`（`ChunkOpsState`：`ChunkStore` + `OpenSearchStore` + index 名稱） | `GET /api/v1/ops/chunks` 的對帳來源。`None` 回 503（只影響這條路由）。回應型別是 `ChunkOpsView` |
+| `cooccurrence` | `Option<Arc<CooccurrenceOpsState>>`（`ChunkEntityStore`） | `GET /api/v1/ops/cooccurrence` 的來源。`None` 回 503（只影響這條路由）。回應型別是 `CooccurrenceStats` |
 | `graph_projection` | `Option<SharedGraphProjection>`（`GraphProjectionState`：`ProjectionStore` + 投影名稱） | `GET /api/v1/ops/graph` 的 lag／rebuild。`None` 回 503。回應型別是 `GraphProjectionView` |
 | `auto_approval_max_concurrent` | `usize` | `GET /ops/discovery` 回報的 AI 並發上限**設定值**。永遠有值，跟 `auto_approval` 是否為 `None` 無關 |
 

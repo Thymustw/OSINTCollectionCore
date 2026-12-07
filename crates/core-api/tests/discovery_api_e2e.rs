@@ -83,6 +83,7 @@ fn build_api(stack: &Stack) -> TestApi {
         graph: None,
         graph_projection: None,
         chunks: None.into(),
+        cooccurrence: None,
         import: None,
         search: None.into(),
         semantic_search: None.into(),

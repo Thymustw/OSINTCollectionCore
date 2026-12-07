@@ -53,6 +53,7 @@
 | `osint-chunk-worker` | 18090 | 把文件切成段落，供之後的段落檢索使用 | 訂閱 `dedup.completed`（只處理非重複文件）→ 切段寫 PostgreSQL → 發布 `document.chunked` |
 | `osint-inference` | 18091（只綁 `127.0.0.1`） | 本機向量模型的推論服務（Python，沒有認證、只對內） | 被 `osint-chunk-embedder` 以 HTTP 呼叫；不連資料庫、不訂閱事件 |
 | `osint-chunk-embedder` | 18092 | 替段落算向量（目前搜尋還沒使用） | 訂閱 `document.chunked` → 從 PostgreSQL 重讀段落 → 呼叫 `osint-inference` → 寫 OpenSearch `osint-chunks` |
+| `osint-cooccurrence-worker` | 18093 | 記錄每個段落提到哪些實體，並統計「兩個實體在幾份文件的同一段裡一起出現」 | 訂閱 `entity.extracted` 與 `document.chunked`，同一份文件的實體抽取與段落都完成才計算 → 寫 PostgreSQL；不發布事件 |
 
 ### 所有應用服務共有的端點
 

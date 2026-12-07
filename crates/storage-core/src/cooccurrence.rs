@@ -159,6 +159,23 @@ pub struct CooccurrenceStats {
     /// `chunk_entities` 指向已不存在段落的列數（重切後、重新對應前的過渡期）。
     pub orphan_chunk_entities: u64,
     pub skipped_chunks: u64,
+    /// `chunk_entities.entity_id` 指向已被 merge（`entities.merged_into IS NOT NULL`）的實體的列數。
+    /// merge 會改寫 `entity_extractions` 但不會重算對應，所以這些是過時對應；不為 0 時跑
+    /// `osint-cooccurrence-worker --rebuild`（目前沒有 `entity.merged` producer，不會自動重算）。
+    pub merged_entity_refs: u64,
+    /// 「有段落、且有 `entity_extracted` provenance claim，但沒有 `chunk_entity_state`」的文件數：
+    /// 兩個輸入都齊了卻還沒對應。cooccurrence-worker 停著、落後、或處理失敗時會 > 0。
+    pub unmapped_ready_documents: u64,
+}
+
+/// 一份文件裡一筆「有 `text_offset`」的實體抽取（[`ChunkEntityStore::list_document_mentions`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentMention {
+    /// `entity_extractions.entity_id` 原值（merge 已改寫成 survivor）。
+    pub entity_id: Uuid,
+    /// 串接文字的字元 offset（同 `document_chunks.start_char` 的座標系）。
+    pub offset: u32,
+    pub extractor_version: String,
 }
 
 #[async_trait]
@@ -211,6 +228,17 @@ pub trait ChunkEntityStore: Send + Sync {
     ) -> Result<Vec<EntityCooccurrence>, StorageError>;
 
     async fn cooccurrence_stats(&self) -> Result<CooccurrenceStats, StorageError>;
+
+    /// 一份文件所有「有 `text_offset`」的抽取：(entity_id, offset, extractor_version)。**不截斷**。
+    /// entity_id 為 `entity_extractions.entity_id` 原值（merge 已改寫成 survivor）。
+    ///
+    /// 依 (offset, entity_id) 升序。沒有 offset 的抽取（組織、人物）不回傳——它們不屬於任何段落。
+    /// 不能用 `RelationalStore::list_entity_extractions_by_object`：那支夾在 100 筆，
+    /// 而單份文件抽取上限是 500，會靜默截斷。`text_offset` 為負值視為資料損壞，回 `CorruptionSuspected`。
+    async fn list_document_mentions(
+        &self,
+        document_id: Uuid,
+    ) -> Result<Vec<DocumentMention>, StorageError>;
 }
 
 /// `list_cooccurrences` 的上限。

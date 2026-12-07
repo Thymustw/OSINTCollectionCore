@@ -122,6 +122,7 @@ fn build_api(stack: &Stack, producer: Arc<EventProducer>) -> TestApi {
         graph: None,
         graph_projection: None,
         chunks: None.into(),
+        cooccurrence: None,
         import: Some(Arc::new(ImportState {
             store: Arc::new(stack.pg.clone()),
             sink: Arc::new(sink),

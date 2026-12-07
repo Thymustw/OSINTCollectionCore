@@ -122,6 +122,7 @@ fn build_api(stack: &Stack, index: &str, role: Role) -> TestApi {
         graph: None,
         graph_projection: None,
         chunks: None.into(),
+        cooccurrence: None,
         import: None,
         search: Some(Arc::new(SearchState {
             store: stack.os.clone(),

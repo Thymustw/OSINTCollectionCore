@@ -37,6 +37,7 @@ members = [
     "crates/chunk-worker",
     "crates/chunk-embedder",
     "crates/cooccurrence",
+    "crates/cooccurrence-worker",
     "crates/stix-worker",
     "crates/osint-cli",
     "crates/worker-skeleton",

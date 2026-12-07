@@ -189,3 +189,9 @@ services:
   osint-chunk-embedder:
     mem_limit: 128m
     cpus: "0.50"
+
+  # 每份文件：讀 claim／段落／抽取（≤ 500 筆）、純計算、一個交易寫回。沒有模型、沒有批次，
+  # 是比 chunk-embedder 更輕的常駐消費者，比照 stix／discovery-worker 的 256m／0.25 核。
+  osint-cooccurrence-worker:
+    mem_limit: 256m
+    cpus: "0.25"

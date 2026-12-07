@@ -650,3 +650,23 @@ services:
     restart: unless-stopped
     stop_grace_period: 15s
     logging: *osint-logging
+
+  # ADR-016 D9 M3：訂閱 entity.extracted 與 document.chunked，兩個輸入都齊時算段落↔實體對應
+  # 與共現配對，寫 chunk_entities／entity_cooccurrences。只碰 Postgres，不發事件（投影是 M4）。
+  osint-cooccurrence-worker:
+    build:
+      <<: *osint-build
+      target: osint-cooccurrence-worker
+    image: osint-core/osint-cooccurrence-worker:0.1.0
+    hostname: osint-cooccurrence-worker
+    profiles: ["app"]
+    environment:
+      <<: *osint-env
+      OSINT__COOCCURRENCE_WORKER__BIND: 0.0.0.0:18093
+    ports:
+      - "18093:18093"
+    networks:
+      - osint-core
+    depends_on: *osint-depends
+    restart: unless-stopped
+    logging: *osint-logging

@@ -46,6 +46,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub chunk_embedder: ChunkEmbedderSection,
     #[serde(default)]
+    pub cooccurrence_worker: CooccurrenceWorkerSection,
+    #[serde(default)]
     pub import: ImportSection,
     #[serde(default)]
     pub embedding: EmbeddingSection,
@@ -670,6 +672,29 @@ impl Default for ChunkWorkerSection {
             max_model_tokens: 512,
             max_header_tokens: 64,
             max_source_bytes: 2 * 1024 * 1024,
+            rebuild_page_size: 200,
+        }
+    }
+}
+
+/// cooccurrence-worker（`osint-cooccurrence-worker`，ADR-016 D9 M3）的 health、consumer 與對應設定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CooccurrenceWorkerSection {
+    pub bind: String,
+    pub consumer_group: String,
+    /// 單段相異實體數上限 K（D9-5）。超過整段不產生配對。改它等於換規則：要 `--rebuild`。
+    pub max_entities_per_chunk: usize,
+    /// `--rebuild` 每頁讀幾份有段落的文件（adapter 夾在 1..=1000）。
+    pub rebuild_page_size: u32,
+}
+
+impl Default for CooccurrenceWorkerSection {
+    fn default() -> Self {
+        Self {
+            // 18090 chunk-worker、18091 osint-inference、18092 chunk-embedder，18093 是下一個。
+            bind: "127.0.0.1:18093".into(),
+            consumer_group: "osint-cooccurrence-worker".into(),
+            max_entities_per_chunk: 50,
             rebuild_page_size: 200,
         }
     }
@@ -1739,6 +1764,18 @@ mod tests {
         assert_eq!(cfg.stix_worker.bind, "127.0.0.1:18088");
         assert_eq!(cfg.chunk_worker.bind, "127.0.0.1:18090");
         assert_eq!(cfg.chunk_embedder.bind, "127.0.0.1:18092");
+        assert_eq!(cfg.cooccurrence_worker.bind, "127.0.0.1:18093");
+        assert_eq!(
+            cfg.cooccurrence_worker.consumer_group,
+            "osint-cooccurrence-worker"
+        );
+        assert_eq!(cfg.cooccurrence_worker.max_entities_per_chunk, 50);
+        assert_eq!(cfg.cooccurrence_worker.rebuild_page_size, 200);
+        // default.toml 與程式預設必須一致（只讀 default.toml 的部署與沒有 [cooccurrence_worker] 的部署行為相同）。
+        assert_eq!(
+            cfg.cooccurrence_worker,
+            CooccurrenceWorkerSection::default()
+        );
         assert_eq!(cfg.chunk_embedder.index, "osint-chunks");
         assert_eq!(cfg.chunk_embedder.batch_size, 8);
         assert_eq!(cfg.chunk_worker.consumer_group, "osint-chunk-worker");

@@ -23,11 +23,11 @@ use storage_core::{
     BudgetConsumption, COOCCURRENCE_LIST_LIMIT_MAX, CandidateDiscoveryOutcome, CanonicalStore,
     CapabilityDescriptor, ChunkEntity, ChunkEntitySource, ChunkEntityStore, ChunkStats, ChunkStore,
     CollectionDailyUsage, ConnectorRunStateUpdate, CooccurrenceStats, DailyUsage, DocumentChunk,
-    DocumentMapping, EntityCooccurrence, EntityPair, EventOutboxStore, HealthProvider,
-    JobPurgeFilter, MappingDelta, MappingState, OutboxEvent, RECLAIM_ORPHAN_COLLECT_JOB_ERROR,
-    RECLAIM_ORPHAN_JOB_ERROR, RelationalStore, SimhashCandidate, StorageAdapter, StorageError,
-    StorageHealth, Transaction, TransactionalStore, clamp_chunk_list_limit, clamp_outbox_limit,
-    pair_set_diff, validate_chunks, validate_mapping,
+    DocumentMapping, DocumentMention, EntityCooccurrence, EntityPair, EventOutboxStore,
+    HealthProvider, JobPurgeFilter, MappingDelta, MappingState, OutboxEvent,
+    RECLAIM_ORPHAN_COLLECT_JOB_ERROR, RECLAIM_ORPHAN_JOB_ERROR, RelationalStore, SimhashCandidate,
+    StorageAdapter, StorageError, StorageHealth, Transaction, TransactionalStore,
+    clamp_chunk_list_limit, clamp_outbox_limit, pair_set_diff, validate_chunks, validate_mapping,
 };
 use uuid::Uuid;
 
@@ -4217,8 +4217,17 @@ impl ChunkEntityStore for PostgresCanonicalStore {
     }
 
     async fn cooccurrence_stats(&self) -> Result<CooccurrenceStats, StorageError> {
-        let (mapped, skipped, chunk_entities, orphans, pairs): (i64, i64, i64, i64, i64) =
-            sqlx::query_as(
+        // unmapped_ready_documents 的 claim 判準同 entity-worker `already_claimed`：
+        // provenance.subject_id = 文件 id 且 action = 'entity_extracted'。
+        let (mapped, skipped, chunk_entities, orphans, pairs, merged_refs, unmapped_ready): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = sqlx::query_as(
                 r#"
                 SELECT
                     (SELECT count(*) FROM chunk_entity_state),
@@ -4226,7 +4235,16 @@ impl ChunkEntityStore for PostgresCanonicalStore {
                     (SELECT count(*) FROM chunk_entities),
                     (SELECT count(*) FROM chunk_entities ce
                        WHERE NOT EXISTS (SELECT 1 FROM document_chunks dc WHERE dc.id = ce.chunk_id)),
-                    (SELECT count(*) FROM entity_cooccurrences)
+                    (SELECT count(*) FROM entity_cooccurrences),
+                    (SELECT count(*) FROM chunk_entities ce
+                       JOIN entities e ON e.id = ce.entity_id
+                       WHERE e.merged_into IS NOT NULL),
+                    (SELECT count(*) FROM (SELECT DISTINCT dc.document_id FROM document_chunks dc) d
+                       WHERE EXISTS (SELECT 1 FROM provenance p
+                                     WHERE p.subject_id = d.document_id
+                                       AND p.action = 'entity_extracted')
+                         AND NOT EXISTS (SELECT 1 FROM chunk_entity_state s
+                                         WHERE s.document_id = d.document_id))
                 "#,
             )
             .fetch_one(self.conn().await?.as_mut())
@@ -4239,6 +4257,37 @@ impl ChunkEntityStore for PostgresCanonicalStore {
             pairs: u(pairs),
             orphan_chunk_entities: u(orphans),
             skipped_chunks: u(skipped),
+            merged_entity_refs: u(merged_refs),
+            unmapped_ready_documents: u(unmapped_ready),
         })
+    }
+
+    async fn list_document_mentions(
+        &self,
+        document_id: Uuid,
+    ) -> Result<Vec<DocumentMention>, StorageError> {
+        // 刻意沒有 LIMIT：單份文件抽取上限 500（entity-worker max_extractions），
+        // 截斷會讓對應靜默缺實體。
+        let rows: Vec<(Uuid, i32, String)> = sqlx::query_as(
+            r#"
+            SELECT entity_id, text_offset, extractor_version
+            FROM entity_extractions
+            WHERE object_id = $1 AND text_offset IS NOT NULL
+            ORDER BY text_offset ASC, entity_id ASC
+            "#,
+        )
+        .bind(document_id)
+        .fetch_all(self.conn().await?.as_mut())
+        .await
+        .map_err(map_sqlx)?;
+        rows.into_iter()
+            .map(|(entity_id, offset, extractor_version)| {
+                Ok(DocumentMention {
+                    entity_id,
+                    offset: cooc_u32(offset, "entity_extractions.text_offset")?,
+                    extractor_version,
+                })
+            })
+            .collect()
     }
 }

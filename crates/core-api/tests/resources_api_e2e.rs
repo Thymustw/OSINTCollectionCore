@@ -156,6 +156,29 @@ fn build_api_with_backends(
     auto_approval_enabled: bool,
     chunks: Option<Arc<core_api::ChunkOpsState>>,
 ) -> TestApi {
+    build_api_full(
+        stack,
+        producer,
+        checks,
+        missing,
+        graph_projection,
+        auto_approval_enabled,
+        chunks,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_api_full(
+    stack: &Stack,
+    producer: Option<Arc<EventProducer>>,
+    checks: Vec<Arc<dyn core_api::ReadyCheck>>,
+    missing: Vec<&'static str>,
+    graph_projection: Option<core_api::SharedGraphProjection>,
+    auto_approval_enabled: bool,
+    chunks: Option<Arc<core_api::ChunkOpsState>>,
+    cooccurrence: Option<Arc<core_api::CooccurrenceOpsState>>,
+) -> TestApi {
     let jwt = JwtService::new(&[b't'; 32], "osint-core", chrono::Duration::hours(1)).expect("jwt");
     let viewer = jwt.issue("e2e-viewer", Role::Viewer).expect("issue");
     let operator = jwt.issue("e2e-operator", Role::Operator).expect("issue");
@@ -189,6 +212,7 @@ fn build_api_with_backends(
         graph: None,
         graph_projection,
         chunks: chunks.into(),
+        cooccurrence,
         import: None,
         search: None.into(),
         semantic_search: None.into(),
@@ -2568,6 +2592,89 @@ async fn ops_chunks_reconciles_pg_chunks_against_vector_index() {
     assert_eq!(body["missing_vectors"], 2, "{body}");
     assert_eq!(body["extra_vectors"], 0, "{body}");
     assert_eq!(body["in_sync"], false, "{body}");
+}
+
+/// `/ops/cooccurrence`：沒接 store 時 503；接上後 200 並含 `CooccurrenceStats` 全部欄位。
+/// 一次性 DB：寫一份「有段落＋有 entity_extracted claim、未對應」的文件，`unmapped_ready_documents` 應為 1。
+#[tokio::test]
+async fn ops_cooccurrence_returns_all_stats_fields() {
+    use storage_core::ChunkStore;
+    let stack = connect_stack().await;
+    let api = build_api(&stack, None);
+    let (status, body, _) = send(&api.app, get("/api/v1/ops/cooccurrence", &api.viewer)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("PostgreSQL"),
+        "{body}"
+    );
+
+    let doc = new_document(DocumentType::Article, None);
+    stack.pg.put_document(&doc).await.unwrap();
+    stack
+        .pg
+        .replace_document_chunks(
+            doc.id,
+            &[storage_core::DocumentChunk {
+                id: storage_core::chunk_id(doc.id, "fixed", 1, 0),
+                document_id: doc.id,
+                seq: 0,
+                start_char: 0,
+                end_char: 2,
+                text: "段落".into(),
+                header: None,
+                token_count: 2,
+                strategy: "fixed".into(),
+                strategy_version: 1,
+                simhash: None,
+                group_id: None,
+                created_at: Utc::now(),
+            }],
+        )
+        .await
+        .unwrap();
+    stack
+        .pg
+        .put_provenance(&core_model::Provenance {
+            id: Uuid::now_v7(),
+            subject_id: doc.id,
+            action: "entity_extracted".into(),
+            parent_id: None,
+            raw_evidence_id: None,
+            processor: "entity-worker".into(),
+            processor_version: "e2e".into(),
+            timestamp: Utc::now(),
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+
+    let api = build_api_full(
+        &stack,
+        None,
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        None,
+        Some(Arc::new(core_api::CooccurrenceOpsState {
+            store: Arc::new(stack.pg.clone()),
+        })),
+    );
+    let (status, body, _) = send(&api.app, get("/api/v1/ops/cooccurrence", &api.viewer)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for field in [
+        "mapped_documents",
+        "chunk_entities",
+        "pairs",
+        "orphan_chunk_entities",
+        "skipped_chunks",
+        "merged_entity_refs",
+        "unmapped_ready_documents",
+    ] {
+        assert!(body[field].is_u64(), "缺欄位 {field}：{body}");
+    }
+    assert_eq!(body["unmapped_ready_documents"], 1, "{body}");
+    assert_eq!(body["mapped_documents"], 0, "{body}");
 }
 
 // ---------------------------------------------------------------- resolve / merge

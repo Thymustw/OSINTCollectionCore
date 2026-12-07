@@ -14,10 +14,10 @@
 | `GET /ready` | **就緒探針**：這個行程能收流量嗎（依賴的後端就緒了嗎） | `{"ready":true,"checks":[...]}` |
 | `GET /metrics` | **Prometheus 格式指標**：計數器、佇列深度、延遲等 | Prometheus text 格式 |
 
-一次確認 13 個服務是否存活（18091 是 `osint-inference`，只綁 `127.0.0.1`）：
+一次確認 14 個服務是否存活（18091 是 `osint-inference`，只綁 `127.0.0.1`）：
 
 ```bash
-for p in 18080 18081 18082 18083 18084 18085 18086 18087 18088 18089 18090 18091 18092; do
+for p in 18080 18081 18082 18083 18084 18085 18086 18087 18088 18089 18090 18091 18092 18093; do
   printf ":%s  " $p; curl -s localhost:$p/health
   echo
 done
@@ -102,6 +102,7 @@ OpenSearch 冷開機約需 3 分鐘，比 `osint-api` 慢。這段期間：
 | `GET /api/v1/ops/failed-events` | 處理失敗的事件記錄 |
 | `GET /api/v1/ops/graph` | 圖投影（Neo4j）的 lag 與最近一次 rebuild 狀態 |
 | `GET /api/v1/ops/chunks` | 段落數與段落向量數的對帳（`missing_vectors`／`extra_vectors`／`in_sync`）。兩個數字不是同一瞬間取的，寫入進行中會跳動，穩定後才有意義；消費落後看 `/api/v1/ops/queues` 的 `chunk-embedder` 列 |
+| `GET /api/v1/ops/cooccurrence` | 段落共現的對帳：已計算的文件數、段落與實體的對應數、實體配對數，以及三個「需要重算」的訊號——`unmapped_ready_documents`（抽取與段落都完成了卻還沒計算）、`merged_entity_refs`（指向已合併實體的舊對應）、`orphan_chunk_entities`（指向已不存在段落的對應）。後兩者與「消費進度已追上但第一項仍不為 0」時，執行 `osint-cooccurrence-worker --rebuild` |
 | `GET /api/v1/ops/discovery` | Discovery 的 AI 並發上限、Candidate 各狀態數量、最近 AI Run 歷史、今天有用量的 collection |
 
 重送失敗事件需要 operator 以上：

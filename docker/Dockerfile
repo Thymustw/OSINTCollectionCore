@@ -1,13 +1,14 @@
 # syntax=docker/dockerfile:1.11
 #
-# OSINT Intelligence Core — 十個服務的 multi-stage build。
+# OSINT Intelligence Core — 十三個服務的 multi-stage build。
 #
 # 用法（從 repo 根目錄）：
 #   docker build -f docker/Dockerfile --target osint-api -t osint-core/osint-api:0.1.0 .
-# 十個 target：osint-api / osint-collector / osint-normalizer /
+# 十三個 target：osint-api / osint-collector / osint-normalizer /
 #              osint-deduplicator / osint-entity-worker / osint-indexer /
 #              osint-graph-worker / osint-embedding-worker / osint-stix-worker /
-#              osint-discovery-worker / osint-chunk-worker / osint-chunk-embedder
+#              osint-discovery-worker / osint-chunk-worker / osint-chunk-embedder /
+#              osint-cooccurrence-worker
 #
 # ---------------------------------------------------------------------------
 # 為什麼用 BuildKit cache mount 而不是 cargo-chef
@@ -73,7 +74,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
  && for bin in osint-api osint-collector osint-normalizer \
                osint-deduplicator osint-entity-worker osint-indexer \
                osint-graph-worker osint-embedding-worker osint-stix-worker \
-               osint-discovery-worker osint-chunk-worker osint-chunk-embedder; do \
+               osint-discovery-worker osint-chunk-worker osint-chunk-embedder \
+               osint-cooccurrence-worker; do \
         cp "target/release/$bin" "/out/$bin"; \
     done \
  && ls -l /out
@@ -247,3 +249,11 @@ EXPOSE 18092
 HEALTHCHECK --interval=10s --timeout=3s --start-period=60s --retries=12 \
     CMD curl -fsS http://127.0.0.1:18092/health || exit 1
 ENTRYPOINT ["/usr/local/bin/osint-chunk-embedder"]
+
+# ADR-016 D9 M3：entity.extracted／document.chunked → 段落↔實體對應與共現配對（只讀寫 Postgres）。
+FROM runtime-base AS osint-cooccurrence-worker
+COPY --from=builder --chown=root:root --chmod=555 /out/osint-cooccurrence-worker /usr/local/bin/osint-cooccurrence-worker
+EXPOSE 18093
+HEALTHCHECK --interval=10s --timeout=3s --start-period=60s --retries=12 \
+    CMD curl -fsS http://127.0.0.1:18093/health || exit 1
+ENTRYPOINT ["/usr/local/bin/osint-cooccurrence-worker"]

@@ -158,6 +158,15 @@ pub struct ChunkOpsState {
     pub index: String,
 }
 
+/// `GET /api/v1/ops/cooccurrence` 的對帳來源：PostgreSQL 共現表（ADR-016 D9 M3）。
+///
+/// 只依賴 Postgres，而 Postgres 在 `osint-api` 啟動時已重試連上，所以在 [`AppState`] 用
+/// `Option`（不是 [`Late`]）：`None` 只出現在沒接 Postgres 的測試組裝。
+#[derive(Clone)]
+pub struct CooccurrenceOpsState {
+    pub store: Arc<dyn storage_core::ChunkEntityStore + Send + Sync>,
+}
+
 pub type SharedStore = Arc<dyn CanonicalWriteStore + Send + Sync>;
 
 /// 物件儲存（Raw Evidence blob）handle。理由同 [`SharedStore`]：
@@ -256,6 +265,9 @@ pub struct AppState {
     /// 段落／段落向量對帳。空代表 Postgres 或 OpenSearch 還沒接上，
     /// **只有** `GET /api/v1/ops/chunks` 回 503。與 [`AppState::search`] 同時接上。
     pub chunks: Late<ChunkOpsState>,
+    /// 段落共現對帳（ADR-016 D9 M3）。`None` 代表沒接上 Postgres，
+    /// **只有** `GET /api/v1/ops/cooccurrence` 回 503。
+    pub cooccurrence: Option<Arc<CooccurrenceOpsState>>,
     pub import: Option<Arc<ImportState>>,
     /// 全文搜尋。空代表 OpenSearch 還沒接上（背景重試中，見 [`Late`]）。
     pub search: Late<SearchState>,

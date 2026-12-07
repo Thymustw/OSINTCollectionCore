@@ -88,6 +88,7 @@ fn build_api(stack: &Stack, index: &str) -> TestApi {
         graph: None,
         graph_projection: None,
         chunks: None.into(),
+        cooccurrence: None,
         import: None,
         search: None.into(),
         hybrid_weights: core_config::HybridSearchSection::default(),

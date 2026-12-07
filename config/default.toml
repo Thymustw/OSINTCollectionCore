@@ -223,6 +223,14 @@ slow_factor = 3.0
 slow_pause_ms = 2000
 rebuild_page_size = 100
 
+[cooccurrence_worker]
+# 段落↔實體對應與共現（ADR-016 D9 M3）。18090 chunk-worker、18091 osint-inference、18092 chunk-embedder。
+bind = "127.0.0.1:18093"
+consumer_group = "osint-cooccurrence-worker"
+# 單段相異實體數上限 K（D9-5 owner 裁決）。超過整段不配對（IOC 清單段落）。改這個值要 --rebuild。
+max_entities_per_chunk = 50
+rebuild_page_size = 200
+
 [import]
 # POST /api/v1/import 的上限。跟 [http].request_body_limit_bytes 是兩條獨立界線：
 # 一般 API body 維持 1 MiB，檔案上傳另外給 10 MiB，不放寬其他路由。

@@ -22,8 +22,8 @@ pub use chunks::{
 };
 pub use cooccurrence::{
     COOCCURRENCE_LIST_LIMIT_MAX, ChunkEntity, ChunkEntitySource, ChunkEntityStore,
-    CooccurrenceStats, DocumentMapping, EntityCooccurrence, EntityPair, MappingDelta, MappingState,
-    pair_set_diff, validate_mapping,
+    CooccurrenceStats, DocumentMapping, DocumentMention, EntityCooccurrence, EntityPair,
+    MappingDelta, MappingState, pair_set_diff, validate_mapping,
 };
 pub use error::StorageError;
 pub use health::{HealthProvider, StorageHealth};

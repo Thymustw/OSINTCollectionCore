@@ -1,0 +1,33 @@
+[package]
+name = "cooccurrence-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "entity.extracted／document.chunked → 段落↔實體對應與共現配對（ADR-016 D9 M3）→ chunk_entities／entity_cooccurrences"
+
+[[bin]]
+name = "osint-cooccurrence-worker"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true }
+chrono = { workspace = true }
+cooccurrence = { path = "../cooccurrence" }
+core-config = { workspace = true }
+core-events = { workspace = true }
+core-model = { workspace = true }
+core-observability = { workspace = true }
+serde_json = { workspace = true }
+storage-core = { workspace = true }
+storage-postgres = { path = "../storage-postgres" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+# 一次性 topic namespace 與一次性 DB：e2e 不碰開發 DB、不跟執行中的服務共用 topic。
+core-events = { workspace = true, features = ["test-support"] }
+storage-postgres = { path = "../storage-postgres", features = ["test-support"] }

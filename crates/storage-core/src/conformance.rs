@@ -5770,7 +5770,156 @@ where
             )));
         }
     }
+
+    // 11. list_document_mentions：不截斷（150 筆 > list_entity_extractions_by_object 的 100 上限）、
+    //     只回有 offset 的、依 (offset, entity_id) 升序。
+    let doc3 = cooc_document("mentions");
+    store.put_document(&doc3).await?;
+    let mention_entity = tx_entity("cooc-mention");
+    store.put_entity(&mention_entity).await?;
+    for i in 0..150_i32 {
+        store
+            .put_entity_extraction(&cooc_extraction(doc3.id, mention_entity.id, Some(i * 2)))
+            .await?;
+    }
+    for _ in 0..7 {
+        store
+            .put_entity_extraction(&cooc_extraction(doc3.id, mention_entity.id, None))
+            .await?;
+    }
+    let mentions = store.list_document_mentions(doc3.id).await?;
+    if mentions.len() != 150 {
+        return Err(fail(format!(
+            "list_document_mentions 應恰好回 150 筆有 offset 的抽取（不截斷、不含無 offset），實際 {}",
+            mentions.len()
+        )));
+    }
+    let offsets: Vec<u32> = mentions.iter().map(|m| m.offset).collect();
+    let want_offsets: Vec<u32> = (0..150_u32).map(|i| i * 2).collect();
+    if offsets != want_offsets {
+        return Err(fail("list_document_mentions 的 offset 不對或不是升序"));
+    }
+    if mentions
+        .iter()
+        .any(|m| m.entity_id != mention_entity.id || m.extractor_version != "conformance-1")
+    {
+        return Err(fail(
+            "list_document_mentions 的 entity_id／extractor_version 讀回不一致",
+        ));
+    }
+    if !store
+        .list_document_mentions(Uuid::now_v7())
+        .await?
+        .is_empty()
+    {
+        return Err(fail("不存在的文件 list_document_mentions 應回空"));
+    }
+
+    // 12. 對帳數：merged_entity_refs、unmapped_ready_documents（差值）。
+    let base = store.cooccurrence_stats().await?;
+    // doc4：有段落＋有 entity_extracted claim、還沒對應 → unmapped_ready +1。
+    // doc5：有段落、沒有 claim → 不算（還沒抽取，不是「就緒」）。
+    let doc4 = cooc_document("ready");
+    let doc5 = cooc_document("not-ready");
+    store.put_document(&doc4).await?;
+    store.put_document(&doc5).await?;
+    let chunk4 = chunk_id(doc4.id, "fixed", 1, 0);
+    for (doc, chunk) in [(&doc4, chunk4), (&doc5, chunk_id(doc5.id, "fixed", 1, 0))] {
+        store
+            .replace_document_chunks(
+                doc.id,
+                &[DocumentChunk {
+                    id: chunk,
+                    document_id: doc.id,
+                    seq: 0,
+                    start_char: 0,
+                    end_char: 8,
+                    text: "甲與乙。乙與丙。".into(),
+                    header: None,
+                    token_count: 8,
+                    strategy: "fixed".into(),
+                    strategy_version: 1,
+                    simhash: None,
+                    group_id: None,
+                    created_at: fixture_ts(),
+                }],
+            )
+            .await?;
+    }
+    store
+        .put_provenance(&cooc_claim(doc4.id, "entity_extracted"))
+        .await?;
+    // 別的 action 的 provenance 不算 claim。
+    store
+        .put_provenance(&cooc_claim(doc5.id, "deduplicated"))
+        .await?;
+    let after_ready = store.cooccurrence_stats().await?;
+    if after_ready.unmapped_ready_documents != base.unmapped_ready_documents + 1 {
+        return Err(fail(format!(
+            "有段落＋有 entity_extracted claim、未對應的文件應 +1（只有 doc4），實際 {base:?} → {after_ready:?}"
+        )));
+    }
+    // doc4 對應後 → 回到原值；對應裡掛一個之後會被 merge 的實體。
+    let loser = tx_entity("cooc-merged-loser");
+    let survivor = tx_entity("cooc-merged-survivor");
+    store.put_entity(&loser).await?;
+    store.put_entity(&survivor).await?;
+    store
+        .replace_document_mapping(&cooc_mapping(
+            doc4.id,
+            chunk4,
+            &[loser.id, survivor.id],
+            &[EntityPair::new(loser.id, survivor.id).expect("不同實體")],
+            10,
+        ))
+        .await?;
+    let mapped = store.cooccurrence_stats().await?;
+    if mapped.unmapped_ready_documents != base.unmapped_ready_documents
+        || mapped.merged_entity_refs != base.merged_entity_refs
+    {
+        return Err(fail(format!(
+            "doc4 對應後 unmapped_ready 應回原值、merged_entity_refs 不變，實際 {base:?} → {mapped:?}"
+        )));
+    }
+    let merged = Entity {
+        merged_into: Some(survivor.id),
+        ..loser.clone()
+    };
+    store.put_entity(&merged).await?;
+    let after_merge = store.cooccurrence_stats().await?;
+    if after_merge.merged_entity_refs != base.merged_entity_refs + 1 {
+        return Err(fail(format!(
+            "對應指向已 merge 的實體應讓 merged_entity_refs +1，實際 {base:?} → {after_merge:?}"
+        )));
+    }
     Ok(())
+}
+
+fn cooc_extraction(document_id: Uuid, entity_id: Uuid, offset: Option<i32>) -> EntityExtraction {
+    EntityExtraction {
+        id: Uuid::now_v7(),
+        object_id: document_id,
+        entity_id,
+        extractor: "conformance".into(),
+        extractor_version: "conformance-1".into(),
+        confidence: 1.0,
+        text_offset: offset,
+        excerpt: None,
+    }
+}
+
+fn cooc_claim(document_id: Uuid, action: &str) -> Provenance {
+    Provenance {
+        id: Uuid::now_v7(),
+        subject_id: document_id,
+        action: action.into(),
+        parent_id: None,
+        raw_evidence_id: None,
+        processor: "conformance".into(),
+        processor_version: "0".into(),
+        timestamp: fixture_ts(),
+        metadata: json!({}),
+    }
 }
 
 /// 並發：多份文件同時貢獻同一對、同時拿掉同一對，計數要正確；同一份文件被多個 worker

@@ -95,6 +95,10 @@ async fn run() -> Result<(), String> {
     // 一份 Arc 給所有 handler 用（AppState.store 與 ImportState.store 是同一個）。
     let shared: SharedStore = Arc::new(store.clone());
     let shared_store: Option<SharedStore> = Some(shared.clone());
+    // 共現對帳只依賴 Postgres（上面已重試連上），所以是 Option 不是 Late。
+    let cooccurrence = Some(Arc::new(core_api::CooccurrenceOpsState {
+        store: Arc::new(store.clone()) as Arc<dyn storage_core::ChunkEntityStore + Send + Sync>,
+    }));
 
     let ready = ReadyProbe::new(vec![Arc::new(PostgresReady {
         store: store.clone(),
@@ -359,6 +363,7 @@ async fn run() -> Result<(), String> {
         graph,
         graph_projection,
         chunks,
+        cooccurrence,
         import,
         search,
         semantic_search,
@@ -556,6 +561,18 @@ fn queue_bindings(cfg: &AppConfig) -> Vec<QueueBinding> {
         QueueBinding {
             service: "chunk-embedder",
             group: cfg.chunk_embedder.consumer_group.clone(),
+            topic: core_events::EventTopic::DocumentChunked.as_str(),
+        },
+        // cooccurrence-worker 同一個 group 訂兩個 topic（`crates/cooccurrence-worker/src/main.rs`），
+        // lag 按 (group, topic) 算，所以拆兩筆。
+        QueueBinding {
+            service: "cooccurrence-worker",
+            group: cfg.cooccurrence_worker.consumer_group.clone(),
+            topic: core_events::EventTopic::EntityExtracted.as_str(),
+        },
+        QueueBinding {
+            service: "cooccurrence-worker",
+            group: cfg.cooccurrence_worker.consumer_group.clone(),
             topic: core_events::EventTopic::DocumentChunked.as_str(),
         },
         QueueBinding {
@@ -910,7 +927,7 @@ async fn fallback() -> (axum::http::StatusCode, axum::Json<ErrorBody>) {
                  /api/v1/tokens（admin）、/api/v1/ops/health、/api/v1/ops/metrics、\
                  /api/v1/ops/connectors、POST /api/v1/ops/connectors/{{id}}/reset-backoff、\
                  /api/v1/ops/queues、/api/v1/ops/dlq、POST /api/v1/ops/jobs/purge、\
-                 /api/v1/ops/graph 與 /api/v1/ops/discovery、\
+                 /api/v1/ops/graph、/api/v1/ops/chunks、/api/v1/ops/cooccurrence 與 /api/v1/ops/discovery、\
                  sources／connectors／collections／objects／entities／relationships／events／raw、\
                  /api/v1/graph/*、POST /api/v1/import、POST /api/v1/search、POST /api/v1/search/semantic、\
                  POST /api/v1/search/hybrid 與 GET /api/v1/objects/{id}/similar"

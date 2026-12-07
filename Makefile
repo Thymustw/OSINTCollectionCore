@@ -9,6 +9,7 @@
 	run-graph-worker rebuild-graph rebuild-graph-drop \
 	run-embedding-worker rebuild-embeddings rebuild-embeddings-drop \
 	run-stix-worker run-discovery-worker run-chunk-worker rebuild-chunks fetch-tokenizer run-chunk-embedder rebuild-chunk-vectors \
+	run-cooccurrence-worker rebuild-cooccurrence \
 	image-build image-scan image-prune image-ls \
 	compose-up-full compose-down-full compose-ps-full \
 	docs-serve docs-build \
@@ -57,9 +58,11 @@ help:
 	@echo "  make run-chunk-worker  啟動 osint-chunk-worker（需 compose、.env、tokenizer）"
 	@echo "  make run-chunk-embedder 啟動 osint-chunk-embedder（需 compose、osint-inference）"
 	@echo "  make rebuild-chunks    從 PostgreSQL 重切全部非重複文件後結束（不發事件）"
+	@echo "  make run-cooccurrence-worker 啟動 osint-cooccurrence-worker（需 compose 與 .env）"
+	@echo "  make rebuild-cooccurrence    重算全部有段落文件的段落↔實體對應與共現（merge 後／規則升版後）"
 	@echo "  make run-cli ARGS=...  跑 osint-cli 唯讀查詢，例:make run-cli ARGS=\"documents list\""
-	@echo "  make image-build       建十一個服務的容器 image（不 push）"
-	@echo "  make image-scan        trivy image 掃十一個 image（需已安裝 trivy）"
+	@echo "  make image-build       建十三個服務的容器 image（不 push）"
+	@echo "  make image-scan        trivy image 掃十三個 image（需已安裝 trivy）"
 	@echo "  make image-ls          列出本專案的 image 與大小"
 	@echo "  make image-prune       清掉 dangling layer 與 builder 快取"
 	@echo "  make compose-up-full   基礎建設 + 十個應用服務（會先 build）"
@@ -152,7 +155,8 @@ IMAGE_PREFIX ?= osint-core
 SERVICES := osint-api osint-collector osint-normalizer \
 	osint-deduplicator osint-entity-worker osint-indexer \
 	osint-graph-worker osint-embedding-worker osint-stix-worker \
-	osint-discovery-worker osint-chunk-worker osint-chunk-embedder
+	osint-discovery-worker osint-chunk-worker osint-chunk-embedder \
+	osint-cooccurrence-worker
 
 # 只 build，不啟動。image 名稱固定成 $(IMAGE_PREFIX)/<服務>:$(IMAGE_TAG)，
 # 所以重 build 會覆蓋同一個 tag（舊的變成 dangling，用 image-prune 清）。
@@ -318,6 +322,15 @@ run-chunk-embedder:
 # 依 document_chunks 重建全部段落向量（覆寫既有）。mapping 破壞性變更改用 `-- --rebuild --drop`。
 rebuild-chunk-vectors:
 	$(CARGO) run -p chunk-embedder --bin osint-chunk-embedder -- --rebuild
+
+# ADR-016 D9 M3 段落↔實體對應與共現。訂閱 entity.extracted、document.chunked（兩者齊了才算）。
+# 只碰 Postgres。細節見 docs/developer/cooccurrence.md。
+run-cooccurrence-worker:
+	$(CARGO) run -p cooccurrence-worker --bin osint-cooccurrence-worker
+
+# 重算全部有段落文件的對應（merge 後 merged_entity_refs > 0、MAPPER_VERSION 或 K 改了之後）。不發事件。
+rebuild-cooccurrence:
+	$(CARGO) run -p cooccurrence-worker --bin osint-cooccurrence-worker -- --rebuild
 
 # 本機唯讀查詢工具（直連 DB，不經 core-api）。用法見 docs/user/cli.md。
 # ARGS 未給時跑 --help，而不是靜默什麼都不做。

@@ -12,7 +12,7 @@ flowchart TB
         App[應用程式 / API 客戶端]
     end
 
-    subgraph CORE["Rust Core（12 個服務）"]
+    subgraph CORE["Rust Core（13 個服務）"]
         API[osint-api<br/>REST API 閘道]
         COL[osint-collector<br/>資料收集]
         NOR[osint-normalizer<br/>正規化]
@@ -25,6 +25,7 @@ flowchart TB
         DIS[osint-discovery-worker<br/>關聯發現]
         CHK[osint-chunk-worker<br/>段落切分]
         CEM[osint-chunk-embedder<br/>段落向量]
+        COO[osint-cooccurrence-worker<br/>段落共現]
     end
 
     INF[osint-inference<br/>向量推論（Python，只對內）]
@@ -82,6 +83,8 @@ flowchart TB
     CEM --> INF
     CEM --> OS
 
+    COO --> PG
+
     RP -.訂閱.-> NOR
     RP -.訂閱.-> DED
     RP -.訂閱.-> ENT
@@ -91,6 +94,7 @@ flowchart TB
     RP -.訂閱.-> STX
     RP -.訂閱.-> CHK
     RP -.訂閱.-> CEM
+    RP -.訂閱.-> COO
     RP -.訂閱.-> DIS
 
     API --> AIE
@@ -226,6 +230,22 @@ STIX 匯入後用 AI Gateway 評估實體解析的自動核准。
 - 讀：PostgreSQL（Document、段落、所屬 Collection）
 - 呼叫：`osint-inference`
 - 寫：OpenSearch（`osint-chunks`）
+
+### osint-cooccurrence-worker
+
+**記錄每個段落提到哪些實體，並統計兩個實體「在幾份文件的同一段裡一起出現」。**
+同一份文件的實體抽取與段落切分由兩個服務各自進行、完成順序不固定；這個服務收到任一邊完成的通知就檢查，
+兩邊都完成才計算，否則等另一邊。重送同一份文件的通知不會重複計數。
+
+- 一段裡的實體太多（預設超過 50 個，例如整段都是 IOC 清單）時，這一段不產生配對，但段落與實體的對應照常記錄
+- 網址與從它拆出來的網域這類「一個字串包含另一個」的組合不算共現
+- 實體合併後不會自動重算，要執行 `osint-cooccurrence-worker --rebuild`；`GET /api/v1/ops/cooccurrence` 看得到需要重算的筆數
+
+目前共現結果**還不會出現在關聯圖上**，見[已知限制](limitations.md)。
+
+- 訂閱：`entity.extracted`、`document.chunked`
+- 讀寫：PostgreSQL（段落、實體抽取、段落實體對應、共現統計）
+- 發布：無
 
 ### osint-inference
 

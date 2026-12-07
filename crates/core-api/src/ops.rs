@@ -1340,6 +1340,30 @@ pub async fn chunks(
     Ok(Json(ChunkOpsView::new(c.index.clone(), &stats, vectors)))
 }
 
+// --------------------------------------------------------------- cooccurrence ops
+
+/// `GET /api/v1/ops/cooccurrence`（ADR-016 D9 M3）。viewer 以上。唯讀、不寫稽核（同 `/ops/chunks`）。
+///
+/// 回 [`storage_core::CooccurrenceStats`] 全部欄位。各欄位意義與「不為 0 時要做什麼」見
+/// `docs/developer/cooccurrence.md` 的 M3 一節。消費落後看 `GET /ops/queues` 的
+/// `cooccurrence-worker` 兩列。
+pub async fn cooccurrence(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> Result<Json<storage_core::CooccurrenceStats>, ApiError> {
+    principal.role.require(Permission::Read)?;
+    let c = state.cooccurrence.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "共現對帳未接上 PostgreSQL。請確認 DATABASE_URL 與 [storage.canonical] 設定，\
+             並看 GET /api/v1/ops/health",
+        )
+    })?;
+    let stats = c.store.cooccurrence_stats().await.map_err(storage_error)?;
+    Ok(Json(stats))
+}
+
 // --------------------------------------------------------------- discovery ops
 
 /// `GET /ops/discovery` 一次最多數幾筆來近似 backlog 計數。
