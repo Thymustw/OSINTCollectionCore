@@ -366,7 +366,9 @@ where
     }
 }
 
-fn chunk_body(
+/// 一段的 OpenSearch 文件內容。`pub` 給語意切段實驗（`examples/semantic_experiment.rs`）共用，
+/// 確保實驗索引的欄位與正式 `osint-chunks` 完全相同。
+pub fn chunk_body(
     chunk: &DocumentChunk,
     document: &Document,
     collection_ids: &[Uuid],

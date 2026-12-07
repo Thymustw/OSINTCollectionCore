@@ -356,6 +356,11 @@ let pg = db.store().clone();             // 需要 DSN 的 guard 用 db.dsn()
 - 行程被砍時 Drop 不會跑；下一次 `create()` 清掃逾時 30 分鐘且無連線的 `osint_test_*`。手動檢查：
   `docker exec osint-core-postgres-1 psql -U osint -d postgres -c "SELECT datname FROM pg_database WHERE datname LIKE 'osint_test_%'"`
   （模板 `osint_test_tpl_*` 留著是正常的，migration 改了會自動建新的；舊模板可手動 `DROP DATABASE`）。
+- ⚠️ **整套跑請用 `cargo nextest run --workspace`，它會讀 `.config/nextest.toml`**：所有整合測試
+  （`kind(test)`）併成 `postgres-e2e` 組，最多 8 支同時跑。不限制時 nextest 依 CPU 數全開，幾十支 e2e
+  同時建 DB、開連線池，會把 Postgres `max_connections=50` 用完（`sorry, too many clients already`），
+  每次紅的是**不同**的測試（2026-12-07 實測連兩次各紅 7、9 支）。限制後連跑兩次 `1303 passed`，
+  各約 87～90 秒。細節見 KNOWN_GAPS §27。
 - 新 crate 要用：`[dev-dependencies]` 加 `storage-postgres = { path = "../storage-postgres", features = ["test-support"] }`。
 - 唯二刻意連開發 DB 的測試：`no_stale_enabled_test_connectors.rs`（守門）與 `acceptance/tests/failure_recovery.rs`（`#[ignore]`）。
 - ⚠️ **跑測試會讓開發 DB 的 migration 跑在容器 image 前面。** 守門測試會對開發 DB 呼叫 `migrate()`，

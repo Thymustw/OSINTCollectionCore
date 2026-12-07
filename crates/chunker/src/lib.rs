@@ -34,6 +34,7 @@
 //! 打包參數預設值、策略選擇規則。
 
 pub mod error;
+pub mod semantic;
 pub mod sentence;
 pub mod tokenizer;
 
@@ -53,6 +54,9 @@ pub enum Strategy {
     Whole,
     Record,
     Fixed,
+    /// 語意切段（M3-4）。**不由 [`select_strategy`] 選出**；只走 [`Chunker::chunk_semantic`]，
+    /// 需要呼叫端先算好句向量。見 [`semantic`] 模組。
+    Semantic,
 }
 
 impl Strategy {
@@ -62,13 +66,14 @@ impl Strategy {
             Self::Whole => "whole",
             Self::Record => "record",
             Self::Fixed => "fixed",
+            Self::Semantic => "semantic",
         }
     }
 
     #[must_use]
     pub fn version(self) -> u32 {
         match self {
-            Self::Whole | Self::Record | Self::Fixed => 1,
+            Self::Whole | Self::Record | Self::Fixed | Self::Semantic => 1,
         }
     }
 }
@@ -227,6 +232,12 @@ impl Chunker {
                 }
             }
             Strategy::Fixed => self.pack(&chars, &mut stats)?,
+            Strategy::Semantic => {
+                return Err(ChunkerError::Config(
+                    "semantic 策略需要句向量，請改用 Chunker::semantic_units＋chunk_semantic"
+                        .into(),
+                ));
+            }
         };
         spans.retain(|s| chars[s.start..s.end].iter().any(|c| !c.is_whitespace()));
 

@@ -30,13 +30,15 @@ use crate::chunks::{ChunkStore, DocumentChunk, chunk_id};
 use crate::error::StorageError;
 #[cfg(feature = "test-support")]
 use crate::outbox::{EventOutboxTestSupport, OutboxEvent};
+// 只有 test-support 的 outbox 契約用到；不加 cfg 時單獨 `-p` 檢查會報 unused import。
+#[cfg(feature = "test-support")]
+use crate::traits::CanonicalWriteStore;
 use crate::traits::{
-    CanonicalStore, CanonicalWriteStore, CheckpointUpdate, ConnectorRunStateUpdate, EmbeddedStore,
-    GraphEdge, GraphNode, GraphPattern, GraphQuery, GraphStore, GraphTraversalOptions,
-    JobPurgeFilter, KeyValueStore, ObjectStore, ProjectionCheckpoint, ProjectionStore,
-    RECLAIM_ORPHAN_COLLECT_JOB_ERROR, RECLAIM_ORPHAN_JOB_ERROR, RebuildState, RebuildStatus,
-    RelationalStore, SearchDocument, SearchQuery, SearchStore, StructuredSearch,
-    TransactionalStore,
+    CanonicalStore, CheckpointUpdate, ConnectorRunStateUpdate, EmbeddedStore, GraphEdge, GraphNode,
+    GraphPattern, GraphQuery, GraphStore, GraphTraversalOptions, JobPurgeFilter, KeyValueStore,
+    ObjectStore, ProjectionCheckpoint, ProjectionStore, RECLAIM_ORPHAN_COLLECT_JOB_ERROR,
+    RECLAIM_ORPHAN_JOB_ERROR, RebuildState, RebuildStatus, RelationalStore, SearchDocument,
+    SearchQuery, SearchStore, StructuredSearch, TransactionalStore,
 };
 
 /// 從 workspace 根目錄載入 `.env`（若存在）。已設定的環境變數不被覆蓋。

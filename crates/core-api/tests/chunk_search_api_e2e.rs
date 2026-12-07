@@ -389,8 +389,13 @@ async fn run_case(stack: &Stack, idx: &Indices) -> Result<(), String> {
     let mut fused_query = query.clone();
     fused_query["retrieval"] = json!("fused");
     let (status, body) = post(&app, &token, "/api/v1/search/hybrid", fused_query.clone()).await;
-    if status != StatusCode::OK || body["retrieval"] != "fused" || !body["degraded_reason"].is_null() {
-        return Err(format!("fused 應 200、retrieval=fused、未降級：{status} {body}"));
+    if status != StatusCode::OK
+        || body["retrieval"] != "fused"
+        || !body["degraded_reason"].is_null()
+    {
+        return Err(format!(
+            "fused 應 200、retrieval=fused、未降級：{status} {body}"
+        ));
     }
     let hits = body["hits"].as_array().cloned().unwrap_or_default();
     if hits.is_empty() || hits.iter().any(|h| h.get("chunk_rank").is_none()) {
@@ -401,7 +406,9 @@ async fn run_case(stack: &Stack, idx: &Indices) -> Result<(), String> {
         .find(|h| h["document_id"] == "ransom-doc")
         .ok_or_else(|| format!("fused 找不到 ransom-doc：{body}"))?;
     if ransom["chunk_rank"] != 1 || ransom["chunk"]["chunk_id"] != "ransom-doc-c1" {
-        return Err(format!("fused 的 ransom-doc 應 chunk_rank 1 並帶 c1：{ransom}"));
+        return Err(format!(
+            "fused 的 ransom-doc 應 chunk_rank 1 並帶 c1：{ransom}"
+        ));
     }
 
     // 3c) semantic 不接受 fused：400，不是靜默改走別條路。
@@ -420,7 +427,9 @@ async fn run_case(stack: &Stack, idx: &Indices) -> Result<(), String> {
         || body["hits"].as_array().is_none_or(Vec::is_empty)
         || body["hits"][0].get("chunk_rank").is_some()
     {
-        return Err(format!("fused 推論不在時應降級成兩路、不帶 chunk_rank：{status} {body}"));
+        return Err(format!(
+            "fused 推論不在時應降級成兩路、不帶 chunk_rank：{status} {body}"
+        ));
     }
     for uri in ["/api/v1/search/semantic", "/api/v1/search/hybrid"] {
         let (status, body) = post(&dead, &token, uri, query.clone()).await;

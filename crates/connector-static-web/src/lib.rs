@@ -443,11 +443,22 @@ mod tests {
                 page.body_text
             );
         }
-        assert!(!page.body_text.contains("關於我們"), "導覽列不該進正文：{}", page.body_text);
-        assert!(!page.body_text.contains("訂閱電子報"), "頁尾不該進正文：{}", page.body_text);
+        assert!(
+            !page.body_text.contains("關於我們"),
+            "導覽列不該進正文：{}",
+            page.body_text
+        );
+        assert!(
+            !page.body_text.contains("訂閱電子報"),
+            "頁尾不該進正文：{}",
+            page.body_text
+        );
         assert!(page.extraction_quality.is_some());
         let items = parse_html(html.as_bytes()).unwrap();
-        assert_eq!(items[0].attributes["clean_version"], content_clean::CLEAN_VERSION);
+        assert_eq!(
+            items[0].attributes["clean_version"],
+            content_clean::CLEAN_VERSION
+        );
         assert!(items[0].attributes["extraction_quality"].is_number());
     }
 

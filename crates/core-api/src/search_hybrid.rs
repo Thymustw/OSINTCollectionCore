@@ -348,9 +348,17 @@ pub async fn hybrid_search(
     )?;
 
     if request.retrieval == Some(Retrieval::Fused) {
-        return fused_search(&state, semantic_state, search_state, bm25_query, &request, limit, pool)
-            .await
-            .map(Json);
+        return fused_search(
+            &state,
+            semantic_state,
+            search_state,
+            bm25_query,
+            &request,
+            limit,
+            pool,
+        )
+        .await
+        .map(Json);
     }
 
     let started = Instant::now();
@@ -427,7 +435,12 @@ async fn fused_search(
     let started = Instant::now();
     let (bm25_hits, doc_leg, chunk_leg) = tokio::join!(
         search_state.store.search(bm25_query),
-        document_leg_only(semantic_state, &request.query, request.language.as_deref(), pool),
+        document_leg_only(
+            semantic_state,
+            &request.query,
+            request.language.as_deref(),
+            pool
+        ),
         chunk_leg_only(state, semantic_state, &request.query, pool),
     );
     let bm25_hits = bm25_hits?;
@@ -440,7 +453,9 @@ async fn fused_search(
         .metrics
         .inc("osint_hybrid_search_latency_ms_sum", elapsed_ms);
     state.metrics.inc("osint_hybrid_search_latency_count", 1);
-    state.metrics.inc("osint_hybrid_search_fused_requests_total", 1);
+    state
+        .metrics
+        .inc("osint_hybrid_search_fused_requests_total", 1);
     state
         .metrics
         .inc("osint_hybrid_search_fused_latency_ms_sum", elapsed_ms);
@@ -486,7 +501,12 @@ async fn fused_search(
             (hits, Retrieval::Fused, None)
         }
         Err(reason) => {
-            let fused = fuse_ranks(&bm25_ids, &doc_ids, weights.bm25_weight, weights.vector_weight);
+            let fused = fuse_ranks(
+                &bm25_ids,
+                &doc_ids,
+                weights.bm25_weight,
+                weights.vector_weight,
+            );
             let hits = fused
                 .into_iter()
                 .take(limit as usize)
@@ -577,7 +597,10 @@ mod tests {
         assert!(json.get("chunk_rank").is_none(), "{json}");
         hit.chunk_rank = Some(None);
         let json = serde_json::to_value(&hit).unwrap();
-        assert!(json["chunk_rank"].is_null() && json.get("chunk_rank").is_some(), "{json}");
+        assert!(
+            json["chunk_rank"].is_null() && json.get("chunk_rank").is_some(),
+            "{json}"
+        );
     }
 
     #[test]

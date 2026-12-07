@@ -328,12 +328,18 @@ mod tests {
     #[test]
     fn rss_content_becomes_body_text_and_summary_is_plain() {
         let items = parse_feed(RSS_FULLTEXT.as_bytes()).unwrap();
-        assert_eq!(items[0].summary.as_deref(), Some("研究人員指出路由器漏洞。"));
+        assert_eq!(
+            items[0].summary.as_deref(),
+            Some("研究人員指出路由器漏洞。")
+        );
         assert_eq!(
             items[0].attributes["body_text"],
             "第一段。\n\n第二段 & 補充。\n\n受影響型號甲"
         );
-        assert_eq!(items[0].attributes["clean_version"], content_clean::CLEAN_VERSION);
+        assert_eq!(
+            items[0].attributes["clean_version"],
+            content_clean::CLEAN_VERSION
+        );
         // 以前沒有 description 時把全文 HTML 塞進 summary；現在 summary 留空、全文進 body。
         assert_eq!(items[1].summary, None);
         assert_eq!(items[1].attributes["body_text"], "全文一。\n\n全文二。");

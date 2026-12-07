@@ -225,8 +225,30 @@ pub fn html_to_text(fragment: &str) -> String {
 
 const SKIP: &[&str] = &["script", "style", "noscript", "template", "svg", "head"];
 const BLOCK: &[&str] = &[
-    "p", "div", "section", "article", "header", "footer", "blockquote", "pre", "ul", "ol", "li",
-    "h1", "h2", "h3", "h4", "h5", "h6", "table", "tr", "dl", "dt", "dd", "figure", "figcaption",
+    "p",
+    "div",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "blockquote",
+    "pre",
+    "ul",
+    "ol",
+    "li",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "table",
+    "tr",
+    "dl",
+    "dt",
+    "dd",
+    "figure",
+    "figcaption",
     "hr",
 ];
 
@@ -326,7 +348,10 @@ mod tests {
             "<p>外</p><p>面</p><table><tr><td><p>{HASH_A}</p><p>{HASH_B}</p></td></tr></table>"
         );
         let out = split_cells(&html);
-        assert!(out.contains(&format!("{HASH_A}</p> <br> <p>{HASH_B}")), "{out}");
+        assert!(
+            out.contains(&format!("{HASH_A}</p> <br> <p>{HASH_B}")),
+            "{out}"
+        );
         assert!(out.starts_with("<p>外</p><p>面</p>"), "儲存格外不動：{out}");
     }
 
@@ -350,10 +375,7 @@ mod tests {
              </tbody></table>"
         );
         // 對照組：不前處理時，儲存格的文字節點直接相接，兩個雜湊黏成一個 128 字元串。
-        let glued: String = Html::parse_fragment(&table)
-            .root_element()
-            .text()
-            .collect();
+        let glued: String = Html::parse_fragment(&table).root_element().text().collect();
         assert_eq!(count_hashes(&glued), 0, "對照組應重現黏接：{glued}");
         let text = html_to_text(&split_cells(&table));
         assert_eq!(count_hashes(&text), 2, "{text}");
@@ -368,7 +390,8 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../eval/.cache/raw/twcert/cp-104-10889-f86c4-1.html"
         );
-        let html = std::fs::read_to_string(path).expect("找不到 eval 快取頁面，請先跑 eval/fetch_corpus.py");
+        let html = std::fs::read_to_string(path)
+            .expect("找不到 eval 快取頁面，請先跑 eval/fetch_corpus.py");
         assert_eq!(count_hashes(&html), 27, "快取頁面內容變了");
         let main = extract_main(&html).expect("應抽得到主內容");
         assert_eq!(count_hashes(&main.text), 27, "{}", main.text);
@@ -382,14 +405,20 @@ mod tests {
                     <ul><li>相關文章：完全不在正文裡的雜訊標題</li></ul>\
                     <p>第二段內容也很長很長。</p><table><tr><td>表頭</td><td>甲</td><td>乙</td></tr></table></div>";
         let out = restore_breaks(text, html);
-        assert_eq!(out, "標題\n第一段內容很長很長很長。\n第二段內容也很長很長。\n表頭\n甲\n乙");
+        assert_eq!(
+            out,
+            "標題\n第一段內容很長很長很長。\n第二段內容也很長很長。\n表頭\n甲\n乙"
+        );
         assert_eq!(squeeze(&out), squeeze(text), "非空白字元不能增刪");
     }
 
     #[test]
     fn restore_breaks_keeps_existing_layout_and_survives_mismatch() {
         // 已有換行的不重複加；結構完全對不上時原樣回傳。
-        assert_eq!(restore_breaks("一段\n二段", "<p>一段</p><p>二段</p>"), "一段\n二段");
+        assert_eq!(
+            restore_breaks("一段\n二段", "<p>一段</p><p>二段</p>"),
+            "一段\n二段"
+        );
         assert_eq!(restore_breaks("正文", "<p>完全無關的內容區塊</p>"), "正文");
         assert_eq!(restore_breaks("abc", ""), "abc");
     }
@@ -404,7 +433,9 @@ mod tests {
             include_tables: true,
             ..Options::default()
         };
-        let (mut pages, mut glued_before, mut glued_after) = (0, 0, 0);        for entry in std::fs::read_dir(dir).expect("找不到 eval 快取，請先跑 eval/fetch_corpus.py") {
+        let (mut pages, mut glued_before, mut glued_after) = (0, 0, 0);
+        for entry in std::fs::read_dir(dir).expect("找不到 eval 快取，請先跑 eval/fetch_corpus.py")
+        {
             let path = entry.unwrap().path();
             let html = std::fs::read_to_string(&path).unwrap_or_default();
             let Ok(raw) = extract_with_options(&split_cells(&html), &options) else {
@@ -417,14 +448,25 @@ mod tests {
             let (a, b) = (squeeze(&main.text), squeeze(&raw.content_text));
             if a != b {
                 let i = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
-                let around = |s: &str| s.chars().skip(i.saturating_sub(20)).take(40).collect::<String>();
-                panic!("{} 第 {i} 字起不同\n還原後：{}\n原輸出：{}", path.display(), around(&a), around(&b));
+                let around = |s: &str| {
+                    s.chars()
+                        .skip(i.saturating_sub(20))
+                        .take(40)
+                        .collect::<String>()
+                };
+                panic!(
+                    "{} 第 {i} 字起不同\n還原後：{}\n原輸出：{}",
+                    path.display(),
+                    around(&a),
+                    around(&b)
+                );
             }
             let glued = |t: &str| t.chars().count() > 500 && !t.contains('\n');
             glued_before += usize::from(glued(&raw.content_text));
             glued_after += usize::from(glued(&main.text));
         }
-        eprintln!("頁數 {pages}，>500 字且 0 換行：還原前 {glued_before}，還原後 {glued_after}");        assert!(pages > 0);
+        eprintln!("頁數 {pages}，>500 字且 0 換行：還原前 {glued_before}，還原後 {glued_after}");
+        assert!(pages > 0);
         assert_eq!(glued_after, 0);
     }
 
@@ -448,7 +490,10 @@ mod tests {
 
     #[test]
     fn html_to_text_passes_plain_text_through() {
-        assert_eq!(html_to_text("  純文字   摘要 &amp; 說明 "), "純文字 摘要 & 說明");
+        assert_eq!(
+            html_to_text("  純文字   摘要 &amp; 說明 "),
+            "純文字 摘要 & 說明"
+        );
         assert_eq!(html_to_text(""), "");
     }
 

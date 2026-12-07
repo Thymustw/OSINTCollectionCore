@@ -432,3 +432,125 @@ fn corpus_invariants() {
         tokens.last().copied().unwrap_or(0)
     );
 }
+
+// ---- 語意切段（M3-4）。向量是人工的「主題向量」，讓切點可預期；真實 e5 向量的效果由評估集量。
+
+/// 依句單位文字決定主題：含「勒索」是主題 A，其他是主題 B。
+fn topic_vectors(units: &[chunker::semantic::SemanticUnit]) -> Vec<Vec<f32>> {
+    units
+        .iter()
+        .map(|u| {
+            if u.text.contains("勒索") {
+                vec![1.0, 0.05]
+            } else {
+                vec![0.05, 1.0]
+            }
+        })
+        .collect()
+}
+
+fn two_topic_body() -> String {
+    let a = "勒索軟體集團加密了醫院的檔案並要求贖金。";
+    let b = "央行宣布維持利率不變，市場反應平淡。";
+    format!("{}{}", a.repeat(4), b.repeat(4))
+}
+
+#[test]
+fn semantic_cuts_at_topic_change_without_overlap() {
+    let d = doc(
+        DocumentType::WebPage,
+        Some("兩個主題"),
+        &two_topic_body(),
+        false,
+    );
+    let c = chunker();
+    let units = c.semantic_units(&d).unwrap();
+    assert!(units.len() >= 8, "單位數 {}", units.len());
+    let out = c
+        .chunk_semantic(&d, &topic_vectors(&units), 10.0, Utc::now())
+        .unwrap();
+    assert_eq!(out.strategy, Strategy::Semantic);
+    assert!(out.chunks.iter().all(|c| c.strategy == "semantic"));
+    // 每段只含一個主題：主題轉換點一定是段界。
+    for ch in &out.chunks {
+        let has_a = ch.text.contains("勒索");
+        let has_b = ch.text.contains("央行");
+        assert!(
+            !(has_a && has_b),
+            "第 {} 段混了兩個主題：{}",
+            ch.seq,
+            ch.text
+        );
+    }
+    // 不重疊。
+    for pair in out.chunks.windows(2) {
+        assert!(pair[1].start_char >= pair[0].end_char, "語意切段不應重疊");
+    }
+    assert_invariants(&d, &out.chunks);
+}
+
+#[test]
+fn semantic_respects_target_and_hard_cuts_oversized_sentence() {
+    // 同一主題、很長：只會因 target 切；另含一個超過 512 的單句（IoC 串）。
+    let hashes: String = (0..60)
+        .map(|i| format!("{:064x}", u128::from(i as u32) * 0x9e37_79b9_7f4a_7c15))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let body = format!("{}\n{hashes}\n{}", long_mixed_body(60), long_mixed_body(20));
+    let d = doc(DocumentType::WebPage, Some("長文"), &body, false);
+    let c = chunker();
+    let units = c.semantic_units(&d).unwrap();
+    let same: Vec<Vec<f32>> = units.iter().map(|_| vec![1.0, 0.0]).collect();
+    let out = c.chunk_semantic(&d, &same, 10.0, Utc::now()).unwrap();
+    assert!(out.hard_cuts >= 1, "IoC 長句要硬切");
+    let tok = tokenizer();
+    for ch in &out.chunks {
+        assert!(
+            tok.count(&ch.text).unwrap() <= 300,
+            "第 {} 段超過 target",
+            ch.seq
+        );
+    }
+    assert_invariants(&d, &out.chunks);
+}
+
+#[test]
+fn semantic_rejects_vector_count_mismatch_and_plain_strategy_call() {
+    let d = doc(DocumentType::WebPage, Some("t"), &two_topic_body(), false);
+    let c = chunker();
+    let units = c.semantic_units(&d).unwrap();
+    let mut v = topic_vectors(&units);
+    v.pop();
+    let err = c.chunk_semantic(&d, &v, 10.0, Utc::now()).unwrap_err();
+    assert!(matches!(err, ChunkerError::Invariant(_)), "{err}");
+    let err = c
+        .chunk_with_strategy(&d, Strategy::Semantic, Utc::now())
+        .unwrap_err();
+    assert!(matches!(err, ChunkerError::Config(_)), "{err}");
+}
+
+#[test]
+fn semantic_is_deterministic_and_handles_empty() {
+    let d = doc(DocumentType::WebPage, Some("t"), &two_topic_body(), false);
+    let c = chunker();
+    let units = c.semantic_units(&d).unwrap();
+    let v = topic_vectors(&units);
+    let a = c.chunk_semantic(&d, &v, 25.0, Utc::now()).unwrap();
+    let b = c.chunk_semantic(&d, &v, 25.0, Utc::now()).unwrap();
+    let ids = |o: &chunker::ChunkOutput| {
+        o.chunks
+            .iter()
+            .map(|c| (c.id, c.start_char, c.end_char))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&a), ids(&b));
+    let empty = doc(DocumentType::WebPage, None, "   \n  ", false);
+    let units = c.semantic_units(&empty).unwrap();
+    assert!(units.is_empty());
+    assert!(
+        c.chunk_semantic(&empty, &[], 10.0, Utc::now())
+            .unwrap()
+            .chunks
+            .is_empty()
+    );
+}

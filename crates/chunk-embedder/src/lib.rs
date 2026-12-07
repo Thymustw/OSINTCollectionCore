@@ -14,4 +14,4 @@ mod slow;
 pub use error::ChunkEmbedderError;
 pub use health::serve as serve_health;
 pub use inference::{InferenceClient, InferenceError};
-pub use service::{ChunkEmbedder, EmbedOutcome, EmbedderConfig, RebuildReport};
+pub use service::{ChunkEmbedder, EmbedOutcome, EmbedderConfig, RebuildReport, chunk_body};

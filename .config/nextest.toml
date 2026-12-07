@@ -1,0 +1,18 @@
+# cargo-nextest 設定（本機與 CI 共用，nextest 自動讀這個路徑）。
+#
+# 整合測試（crates/*/tests/*.rs）幾乎都會建一次性 PostgreSQL DB（storage-postgres::test_db）並開連線池
+# （pool_max 10）。nextest 預設依 CPU 數全開，整套跑時同時幾十支 e2e 會把 Postgres max_connections=50
+# 用完，出現 `sorry, too many clients already`／連線池等待逾時，**每次紅的是不同的測試**。
+#
+# 2026-12-07 實測：不限制時連續兩次整套各紅 7、9 支（全是建 DB 失敗，0.03～0.3 秒就結束）；
+# 先前（12-01）同一套曾全綠——負載相依的偶發失敗，不是邏輯錯誤。
+# 這裡把整合測試併成一組、最多 8 支同時跑：8 × 10 連線 > 50 理論上仍可能超，
+# 但測試實際同時持有的連線遠少於 pool_max（閒置連線池只有 1～2 條）；以實測全綠為準。
+# CLAUDE.md §5：每個併發機制都要有界。
+
+[test-groups]
+postgres-e2e = { max-threads = 8 }
+
+[[profile.default.overrides]]
+filter = "kind(test)"
+test-group = "postgres-e2e"

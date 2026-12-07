@@ -26,10 +26,41 @@ scripts/fetch-e5-tokenizer.sh            # → models/e5-small/tokenizer.json（
 | `object_type = article` 且非匯入（RSS／Atom） | `whole` | 不切，整篇一段 |
 | 其他（`web_page`、`advisory`、`report`…） | `fixed` | 300 token／重疊 100 |
 
-D6 的網頁／長篇報告預設是語意切段，那是 M3；在那之前走 `fixed`。
+D6 的網頁／長篇報告預設是語意切段（M3-4，見下節）；**目前仍是實驗，預設不變**，走 `fixed`。
 
 `fixed` 的打包方式：先斷句，再把整句貪婪塞進 300 token；下一段往回帶最多 100 token 的**完整句子**當重疊。
 重疊以句為單位，所以實際重疊不會剛好 100。
+
+### `semantic`（M3-4，`src/semantic.rs`，不由 `select_strategy` 選出）
+
+兩階段，chunker 本身不做 I/O：
+
+1. `Chunker::semantic_units(doc)` 回傳句單位（斷句；單句超過 300 token 先在 token 邊界硬切；純空白單位略過）。
+   呼叫端對每個單位算 e5 向量（`passage: ` 前綴）。
+2. `Chunker::chunk_semantic(doc, vectors, P, now)`：
+   - 相鄰單位 cosine ≤ 全文第 P 百分位處視為主題轉換（`topic_breaks`）。用 `<=` 是因為多對並列最低時，百分位
+     剛好落在最低值上，`<` 會一個都不切（整合測試實際踩到）；全部相似度相同時不切。少於 3 個單位不判斷。
+   - 依轉換點與 300 token 上限貪婪打包，**段落之間不重疊**（`pack_by_breaks`）。
+   - 少於 `MIN_CHUNK_TOKENS`（50）的組併入後一組，放不下再併前一組（`merge_short_groups`）。
+   - 512 保護與 `fixed` 相同。
+   - 向量數與單位數不符回 `Invariant`；`chunk_with_strategy(.., Semantic, ..)` 回 `Config`（沒有向量不能切）。
+
+**為什麼要最短段落**（2026-12-07，20 篇 article 試跑 P10）：不併時 10% 段落 ≤ 30 token，抽樣全是小節標題
+（「Market」12 token）與斷句規則在縮寫處切斷的半句（「…the U.S.」）。併入後 P10／中位／P90 從 30／156／298
+變成 79／206／302，≤ 35 token 的段落 20 → 0。50 是 target 的約 1/6，不是依評估分數調的。
+
+**推論倍數**：全量（1,903 篇）P10 9.31、P25 7.14 倍，高於實驗 5-2g 估的 4～7 倍——併短段讓段數變少、
+句向量數不變。
+
+**評估結果與決定**（2026-12-07，詳見 ADR-016「M3-4」）：OSINT 題組 P25 R@5 0.47 → 0.58（逐題 12:4），
+v0 頂到天花板沒有鑑別力；依「兩題組都較好才切」的規則**預設不切換**。重跑方式：
+
+```bash
+cargo run --release -p chunk-embedder --example semantic_experiment -- --percentile 25 \
+    --index osint-chunks-exp-semantic-p25 --drop          # 約 16 分鐘
+python3 -I eval/run_chunk_eval.py --set osint --compare-index osint-chunks-exp-semantic-p25
+curl -XDELETE http://127.0.0.1:19200/osint-chunks-exp-semantic-p25   # 跑完要刪（CLAUDE.md §15）
+```
 
 ## 512 token 保護
 
@@ -73,6 +104,9 @@ D6 的網頁／長篇報告預設是語意切段，那是 M3；在那之前走 `
 - 句尾後緊接的收尾引號、括號併入前一句：`他說：「已修補。」` 是一句。
 - 開括號、開引號內不斷句；括號深度遇到換行歸零，避免一個沒關的括號吃掉整篇。
 - 輸出的區間連續、不重疊、覆蓋全文，空白歸給前一句。
+- **已知缺陷**：英文縮寫後接空白會被當句尾（`the U.S. government` 在 `U.S.` 後斷）。`fixed` 打包到 300 token 時
+  看不出來；`semantic` 以句為單位算向量，會在這種半句處切出碎片（已靠最短段落併回）。修斷句規則要升**所有策略**
+  的版本並整批重切，所以沒有在 M3-4 順手改（見 KNOWN_GAPS §30）。
 
 ## 設定（`ChunkerConfig`）
 
