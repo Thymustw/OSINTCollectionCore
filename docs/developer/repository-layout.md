@@ -1,4 +1,4 @@
-# Repository layout（39 個 crate；resolver／merge／ai-gateway／stix-adapter／chunker／content-clean 目前是函式庫；十二個 Rust 服務 binary 與 Python 的 `osint-inference` 都在 compose 的 `app` profile）
+# Repository layout（40 個 crate；resolver／merge／ai-gateway／stix-adapter／chunker／content-clean／cooccurrence 目前是函式庫；十二個 Rust 服務 binary 與 Python 的 `osint-inference` 都在 compose 的 `app` profile）
 
 Cargo workspace：`edition = "2024"`、`resolver = "3"`、`rust-version = "1.100.0"`；工具鏈 pin 在 `rust-toolchain.toml` 的 `channel = "1.100.0"`（2026-11-16 起釘版，與 `docker/Dockerfile` 的 `RUST_IMAGE` 同步升）。
 
@@ -45,6 +45,7 @@ crates/
   chunker/               段落切分核心（ADR-016 階段 5 M1）：e5 tokenizer 計數、斷句、512 token 保護；無獨立 binary
   chunk-worker/          段落切分服務（osint-chunk-worker）：dedup.completed → document_chunks、發 document.chunked
   chunk-embedder/        段落向量服務（osint-chunk-embedder）：document.chunked → 從 PG 重讀段落 → osint-inference → OpenSearch osint-chunks
+  cooccurrence/          段落 ↔ 實體對應與共現配對規則（ADR-016 D9 M2，純計算）；docs/developer/cooccurrence.md
   osint-cli/             本機唯讀查詢 CLI（osint-cli）：直連 DB/物件儲存，不經 core-api
   acceptance/            跨服務驗收測試（SPEC §26 Acceptance F、failure/recovery）。無生產程式碼
 services/

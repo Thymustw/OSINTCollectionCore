@@ -7,6 +7,7 @@ pub mod capability;
 pub mod chunks;
 pub mod codec;
 pub mod conformance;
+pub mod cooccurrence;
 pub mod error;
 pub mod health;
 pub mod mock;
@@ -18,6 +19,11 @@ pub use capability::{CapabilityDescriptor, StorageAdapter};
 pub use chunks::{
     CHUNK_LIST_LIMIT_MAX, CHUNK_NAMESPACE, ChunkStats, ChunkStore, DocumentChunk, chunk_id,
     clamp_chunk_list_limit, validate_chunks,
+};
+pub use cooccurrence::{
+    COOCCURRENCE_LIST_LIMIT_MAX, ChunkEntity, ChunkEntitySource, ChunkEntityStore,
+    CooccurrenceStats, DocumentMapping, EntityCooccurrence, EntityPair, MappingDelta, MappingState,
+    pair_set_diff, validate_mapping,
 };
 pub use error::StorageError;
 pub use health::{HealthProvider, StorageHealth};

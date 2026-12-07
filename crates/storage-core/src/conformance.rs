@@ -9,6 +9,7 @@
 //! 停用）。SQLite conformance 用一次性檔案，不需要 guard。守門測試：
 //! `no_stale_enabled_scheduled_test_connectors`。
 
+use std::collections::BTreeSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,6 +28,10 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::chunks::{ChunkStore, DocumentChunk, chunk_id};
+use crate::cooccurrence::{
+    ChunkEntity, ChunkEntitySource, ChunkEntityStore, DocumentMapping, EntityPair, MappingDelta,
+    MappingState,
+};
 use crate::error::StorageError;
 #[cfg(feature = "test-support")]
 use crate::outbox::{EventOutboxTestSupport, OutboxEvent};
@@ -5307,6 +5312,590 @@ where
     }
     if !store.list_document_chunks(document.id).await?.is_empty() {
         return Err(fail("刪文件後段落應被 FK CASCADE 清掉"));
+    }
+    Ok(())
+}
+
+fn cooc_document(label: &str) -> Document {
+    Document {
+        id: Uuid::now_v7(),
+        object_type: DocumentType::Article,
+        schema_version: "1.0".into(),
+        title: Some(format!("cooc-conformance-{label}")),
+        body: Some("甲與乙。乙與丙。".into()),
+        summary: None,
+        language: Some("zh".into()),
+        author: None,
+        published_at: None,
+        modified_at: None,
+        observed_at: fixture_ts(),
+        collected_at: fixture_ts(),
+        source_url: None,
+        canonical_url: None,
+        normalized_content_hash: None,
+        confidence: 0.9,
+        labels: vec![],
+        attributes: json!({}),
+        external_key: None,
+        simhash: None,
+        duplicate_of: None,
+    }
+}
+
+/// 一份文件的 mapping：每個實體一列（全掛在 `chunk` 上），配對由 `pairs` 決定。
+fn cooc_mapping(
+    document_id: Uuid,
+    chunk: Uuid,
+    entities: &[Uuid],
+    pairs: &[EntityPair],
+    hour: u32,
+) -> DocumentMapping {
+    DocumentMapping {
+        document_id,
+        entities: entities
+            .iter()
+            .enumerate()
+            .map(|(i, e)| ChunkEntity {
+                chunk_id: chunk,
+                document_id,
+                entity_id: *e,
+                source: if i % 2 == 0 {
+                    ChunkEntitySource::Extraction
+                } else {
+                    ChunkEntitySource::Gazetteer
+                },
+                mention_count: u32::try_from(i).expect("小") + 1,
+                first_char: u32::try_from(i).expect("小") * 3,
+            })
+            .collect(),
+        pairs: pairs.iter().copied().collect(),
+        state: MappingState {
+            chunk_strategy: "fixed".into(),
+            chunk_strategy_version: 1,
+            chunk_ids_hash: format!("hash-{chunk}"),
+            extractor_version: "conformance-1".into(),
+            mapper_version: 1,
+            skipped_chunks: hour % 3,
+            mapped_at: fixture_ts() + chrono::Duration::hours(i64::from(hour)),
+        },
+    }
+}
+
+/// 段落實體對應與共現（ADR-016 D9）：diff-replace 計數、冪等重送、跨文件計數、clear、
+/// 輸入檢查不寫入、keyset 分頁、對帳統計（含孤兒）、刪文件 CASCADE 不減計數。
+///
+/// 需要一次性資料庫：`cooccurrence_stats` 是全表計數，這裡比的是前後差值，
+/// 但同一 DB 上若有別的測試同時寫共現表，差值會被干擾。
+pub async fn assert_chunk_entity_store<S>(store: &S) -> Result<(), StorageError>
+where
+    S: RelationalStore + ChunkStore + ChunkEntityStore,
+{
+    fn fail(message: impl Into<String>) -> StorageError {
+        StorageError::Unknown {
+            backend: "conformance",
+            message: message.into(),
+        }
+    }
+    fn sorted(mut v: Vec<EntityPair>) -> Vec<EntityPair> {
+        v.sort();
+        v
+    }
+    async fn count<S: ChunkEntityStore>(store: &S, pair: EntityPair) -> Result<u32, StorageError> {
+        Ok(store
+            .get_cooccurrence(pair)
+            .await?
+            .map_or(0, |c| c.document_count))
+    }
+
+    let stats0 = store.cooccurrence_stats().await?;
+
+    let mut ents = Vec::new();
+    for i in 0..4 {
+        let e = tx_entity(&format!("cooc-{i}"));
+        store.put_entity(&e).await?;
+        ents.push(e.id);
+    }
+    let p = |i: usize, j: usize| EntityPair::new(ents[i], ents[j]).expect("不同實體");
+    let doc1 = cooc_document("doc1");
+    let doc2 = cooc_document("doc2");
+    store.put_document(&doc1).await?;
+    store.put_document(&doc2).await?;
+
+    // doc1 有真的段落；doc2 的 chunk_id 指向不存在的段落（孤兒，對帳要數到）。
+    let chunk1 = chunk_id(doc1.id, "fixed", 1, 0);
+    store
+        .replace_document_chunks(
+            doc1.id,
+            &[DocumentChunk {
+                id: chunk1,
+                document_id: doc1.id,
+                seq: 0,
+                start_char: 0,
+                end_char: 8,
+                text: "甲與乙。乙與丙。".into(),
+                header: None,
+                token_count: 8,
+                strategy: "fixed".into(),
+                strategy_version: 1,
+                simhash: None,
+                group_id: None,
+                created_at: fixture_ts(),
+            }],
+        )
+        .await?;
+    let orphan_chunk = chunk_id(doc2.id, "fixed", 1, 0);
+
+    // 1. 新增：兩對各 +1。
+    let m1 = cooc_mapping(doc1.id, chunk1, &ents[0..3], &[p(0, 1), p(1, 2)], 0);
+    let d = store.replace_document_mapping(&m1).await?;
+    let want = MappingDelta {
+        pairs_added: sorted(vec![p(0, 1), p(1, 2)]),
+        ..MappingDelta::default()
+    };
+    if d != want {
+        return Err(fail(format!("第一次寫入 delta 應為 {want:?}，實際 {d:?}")));
+    }
+    for pair in [p(0, 1), p(1, 2)] {
+        let c = store
+            .get_cooccurrence(pair)
+            .await?
+            .ok_or_else(|| fail(format!("{pair:?} 寫入後查不到")))?;
+        if c.document_count != 1
+            || c.first_seen != m1.state.mapped_at
+            || c.last_seen != m1.state.mapped_at
+        {
+            return Err(fail(format!(
+                "{pair:?} 應為 count=1、first=last=mapped_at，實際 {c:?}"
+            )));
+        }
+    }
+    let mut want_entities = m1.entities.clone();
+    want_entities.sort_by_key(|e| (e.chunk_id, e.entity_id));
+    if store.list_document_chunk_entities(doc1.id).await? != want_entities {
+        return Err(fail(
+            "list_document_chunk_entities 讀回與寫入不一致（欄位或排序）",
+        ));
+    }
+    if store.get_mapping_state(doc1.id).await? != Some(m1.state.clone()) {
+        return Err(fail("get_mapping_state 讀回與寫入不一致"));
+    }
+
+    // 2. 同一 mapping 重送：delta 全空、計數與時間都不變。
+    let before = store.get_cooccurrence(p(0, 1)).await?;
+    let d = store.replace_document_mapping(&m1).await?;
+    if d != MappingDelta::default() {
+        return Err(fail(format!("同一 mapping 重送 delta 應全空，實際 {d:?}")));
+    }
+    if store.get_cooccurrence(p(0, 1)).await? != before {
+        return Err(fail("同一 mapping 重送後共現列變了"));
+    }
+    if store.list_document_chunk_entities(doc1.id).await? != want_entities {
+        return Err(fail("同一 mapping 重送後 chunk_entities 變了"));
+    }
+
+    // 3. 兩份文件貢獻同一對 → 2。
+    let m2 = cooc_mapping(doc2.id, orphan_chunk, &[ents[0], ents[1]], &[p(0, 1)], 2);
+    let d = store.replace_document_mapping(&m2).await?;
+    if d.pairs_added != vec![p(0, 1)] || !d.pairs_removed.is_empty() {
+        return Err(fail(format!("doc2 加入 (0,1) 的 delta 不對：{d:?}")));
+    }
+    let c = store
+        .get_cooccurrence(p(0, 1))
+        .await?
+        .ok_or_else(|| fail("(0,1) 消失了"))?;
+    if c.document_count != 2 {
+        return Err(fail(format!("兩份文件貢獻同一對 count 應為 2，實際 {c:?}")));
+    }
+    if c.first_seen != m1.state.mapped_at || c.last_seen != m2.state.mapped_at {
+        return Err(fail(format!(
+            "(0,1) first_seen 應保留最早、last_seen 推進到 doc2 的 mapped_at，實際 {c:?}"
+        )));
+    }
+
+    // 4. doc2 改掉 (0,1)、換成 (2,3) → (0,1) 回到 1，不刪列。
+    let m2b = cooc_mapping(doc2.id, orphan_chunk, &[ents[2], ents[3]], &[p(2, 3)], 3);
+    let d = store.replace_document_mapping(&m2b).await?;
+    let want = MappingDelta {
+        pairs_added: vec![p(2, 3)],
+        pairs_removed: vec![p(0, 1)],
+        pairs_deleted: vec![],
+    };
+    if d != want {
+        return Err(fail(format!("doc2 改配對 delta 應為 {want:?}，實際 {d:?}")));
+    }
+    if count(store, p(0, 1)).await? != 1 {
+        return Err(fail("doc2 拿掉 (0,1) 後 count 應回到 1"));
+    }
+    if d.changed_pairs() != [p(0, 1), p(2, 3)].into() {
+        return Err(fail("MappingDelta::changed_pairs 應為 added ∪ removed"));
+    }
+
+    // 5. doc1 也改掉 (0,1)（保留 (1,2)、mapped_at 推進）→ (0,1) 歸零刪列、出現在 pairs_deleted；
+    //    (1,2) 兩邊都有 → 只推進 last_seen、count 不變。
+    let m1b = cooc_mapping(doc1.id, chunk1, &ents[1..3], &[p(1, 2)], 5);
+    let d = store.replace_document_mapping(&m1b).await?;
+    let want = MappingDelta {
+        pairs_added: vec![],
+        pairs_removed: vec![p(0, 1)],
+        pairs_deleted: vec![p(0, 1)],
+    };
+    if d != want {
+        return Err(fail(format!(
+            "doc1 拿掉最後一份 (0,1) delta 應為 {want:?}，實際 {d:?}"
+        )));
+    }
+    if store.get_cooccurrence(p(0, 1)).await?.is_some() {
+        return Err(fail("(0,1) 歸零後應刪列，get_cooccurrence 要回 None"));
+    }
+    let c = store
+        .get_cooccurrence(p(1, 2))
+        .await?
+        .ok_or_else(|| fail("(1,2) 消失了"))?;
+    if c.document_count != 1
+        || c.first_seen != m1.state.mapped_at
+        || c.last_seen != m1b.state.mapped_at
+    {
+        return Err(fail(format!(
+            "(1,2) 兩邊都有：count 應維持 1、只推進 last_seen，實際 {c:?}"
+        )));
+    }
+    if store.get_mapping_state(doc1.id).await? != Some(m1b.state.clone()) {
+        return Err(fail("mapping state 沒有被 upsert 成新值"));
+    }
+
+    // 6. 輸入檢查：document_id 不符、mention_count=0、配對實體不在對應裡 → Configuration，什麼都不寫。
+    let snapshot = (
+        store.list_document_chunk_entities(doc1.id).await?,
+        store.get_mapping_state(doc1.id).await?,
+        store.get_cooccurrence(p(1, 2)).await?,
+        store.cooccurrence_stats().await?,
+    );
+    let mut wrong_doc = cooc_mapping(doc1.id, chunk1, &ents[0..2], &[p(0, 1)], 9);
+    wrong_doc.entities[1].document_id = doc2.id;
+    let mut zero = cooc_mapping(doc1.id, chunk1, &ents[0..2], &[p(0, 1)], 9);
+    zero.entities[0].mention_count = 0;
+    // 配對用到的實體不在這份文件的 chunk_entities 裡（ents[2] 沒有對應列）→ 呼叫端算錯，要擋。
+    let stray_pair = cooc_mapping(doc1.id, chunk1, &ents[0..2], &[p(0, 2)], 9);
+    for (label, bad) in [
+        ("document_id 不符", wrong_doc),
+        ("mention_count=0", zero),
+        ("配對實體不在對應裡", stray_pair),
+    ] {
+        match store.replace_document_mapping(&bad).await {
+            Err(StorageError::Configuration { .. }) => {}
+            other => return Err(fail(format!("{label} 應回 Configuration，實際 {other:?}"))),
+        }
+        let now = (
+            store.list_document_chunk_entities(doc1.id).await?,
+            store.get_mapping_state(doc1.id).await?,
+            store.get_cooccurrence(p(1, 2)).await?,
+            store.cooccurrence_stats().await?,
+        );
+        if now != snapshot {
+            return Err(fail(format!("{label} 被拒絕但資料有變動")));
+        }
+        if store.get_cooccurrence(p(0, 1)).await?.is_some() {
+            return Err(fail(format!("{label} 被拒絕卻寫進了 (0,1)")));
+        }
+    }
+
+    // 7. 對帳統計（差值）：doc1、doc2 已對應；chunk_entities = 2 + 2；配對 (1,2)、(2,3)；
+    //    doc2 的兩列指向不存在的段落 → 孤兒 2。skipped = 5%3 + 3%3 = 2。
+    let stats = store.cooccurrence_stats().await?;
+    let want_delta = (2, 4, 2, 2, 2);
+    let got_delta = (
+        stats.mapped_documents - stats0.mapped_documents,
+        stats.chunk_entities - stats0.chunk_entities,
+        stats.pairs - stats0.pairs,
+        stats.orphan_chunk_entities - stats0.orphan_chunk_entities,
+        stats.skipped_chunks - stats0.skipped_chunks,
+    );
+    if got_delta != want_delta {
+        return Err(fail(format!(
+            "cooccurrence_stats 差值（文件、對應列、配對、孤兒、跳過段）應為 {want_delta:?}，\
+             實際 {got_delta:?}（{stats0:?} → {stats:?}）"
+        )));
+    }
+    // 重切段落：doc1 的舊段落消失 → 它的兩列對應也變孤兒（chunk_id 沒 FK，不會被 CASCADE 刪）。
+    store.replace_document_chunks(doc1.id, &[]).await?;
+    let stats_rechunk = store.cooccurrence_stats().await?;
+    if stats_rechunk.orphan_chunk_entities != stats.orphan_chunk_entities + 2
+        || stats_rechunk.chunk_entities != stats.chunk_entities
+    {
+        return Err(fail(format!(
+            "段落刪掉後 chunk_entities 應保留、孤兒 +2，實際 {stats:?} → {stats_rechunk:?}"
+        )));
+    }
+
+    // 8. keyset 分頁：多造幾對，limit=1 逐頁走完要嚴格升序、不重不漏。
+    let m1c = cooc_mapping(
+        doc1.id,
+        chunk1,
+        &ents,
+        &[p(0, 1), p(0, 2), p(0, 3), p(1, 2), p(1, 3)],
+        6,
+    );
+    store.replace_document_mapping(&m1c).await?;
+    let all = store.list_cooccurrences(None, 1000).await?;
+    let mut paged = Vec::new();
+    let mut after = None;
+    loop {
+        let page = store.list_cooccurrences(after, 1).await?;
+        if page.len() > 1 {
+            return Err(fail(format!("limit=1 回了 {} 列", page.len())));
+        }
+        let Some(row) = page.into_iter().next() else {
+            break;
+        };
+        after = Some(row.pair);
+        paged.push(row);
+        if paged.len() > all.len() {
+            return Err(fail("keyset 分頁沒有前進（游標失效）"));
+        }
+    }
+    if paged != all {
+        return Err(fail("limit=1 逐頁走完的結果與一次取完不同"));
+    }
+    if all.windows(2).any(|w| w[0].pair >= w[1].pair) {
+        return Err(fail("list_cooccurrences 不是依 (a, b) 嚴格升序"));
+    }
+    let ours: BTreeSet<EntityPair> = [p(0, 1), p(0, 2), p(0, 3), p(1, 2), p(1, 3), p(2, 3)].into();
+    let listed: BTreeSet<EntityPair> = all.iter().map(|c| c.pair).collect();
+    if !ours.is_subset(&listed) {
+        return Err(fail(format!(
+            "list_cooccurrences 漏了配對：{:?}",
+            ours.difference(&listed)
+        )));
+    }
+    // 游標停在同一個 a 的中間：要接著回同一個 a 的下一個 b（不能整個 a 跳過）。
+    // ents 是 UUID v7 依序產生，所以 (0,1)、(0,2) 的 a 都是 ents[0]、且緊鄰。
+    let mid = all
+        .iter()
+        .position(|c| c.pair == p(0, 1))
+        .ok_or_else(|| fail("找不到分頁中段的配對"))?;
+    let next = store.list_cooccurrences(Some(all[mid].pair), 1).await?;
+    if next.first().map(|c| c.pair) != all.get(mid + 1).map(|c| c.pair) {
+        return Err(fail(
+            "keyset 游標在同一個 entity_a 中間時，下一頁不是緊接著的那一對",
+        ));
+    }
+    if store.list_cooccurrences(None, 0).await?.len() != 1 {
+        return Err(fail("limit=0 應夾成 1"));
+    }
+
+    // 9. clear：doc2 的 (2,3) 只有它貢獻 → 刪列；doc1 的對應不受影響。
+    let d = store.clear_document_mapping(doc2.id).await?;
+    let want = MappingDelta {
+        pairs_added: vec![],
+        pairs_removed: vec![p(2, 3)],
+        pairs_deleted: vec![p(2, 3)],
+    };
+    if d != want {
+        return Err(fail(format!("clear doc2 delta 應為 {want:?}，實際 {d:?}")));
+    }
+    if !store
+        .list_document_chunk_entities(doc2.id)
+        .await?
+        .is_empty()
+        || store.get_mapping_state(doc2.id).await?.is_some()
+    {
+        return Err(fail("clear 後 doc2 的 chunk_entities／state 應清空"));
+    }
+    if store.clear_document_mapping(doc2.id).await? != MappingDelta::default() {
+        return Err(fail("對已清空的文件再 clear 應是 no-op"));
+    }
+    // doc2 再貢獻 (0,1)，clear 後 (0,1) 從 2 減回 1（遞減而不是刪列）。
+    store
+        .replace_document_mapping(&cooc_mapping(
+            doc2.id,
+            orphan_chunk,
+            &ents[0..2],
+            &[p(0, 1)],
+            7,
+        ))
+        .await?;
+    if count(store, p(0, 1)).await? != 2 {
+        return Err(fail("doc2 重新貢獻 (0,1) 後 count 應為 2"));
+    }
+    let d = store.clear_document_mapping(doc2.id).await?;
+    if d.pairs_removed != vec![p(0, 1)] || !d.pairs_deleted.is_empty() {
+        return Err(fail(format!("clear 遞減但未歸零：delta 不對 {d:?}")));
+    }
+    if count(store, p(0, 1)).await? != 1 {
+        return Err(fail("clear doc2 後 (0,1) 應從 2 減回 1"));
+    }
+
+    // 10. 刪文件（沒先 clear）：FK CASCADE 帶走 chunk_entities／pairs／state，
+    //     但 entity_cooccurrences 是跨文件彙總、沒有 document_id 可 CASCADE，計數**不會**減。
+    //     這是 schema 的既定行為（所以呼叫端刪文件前必須先 clear_document_mapping）；
+    //     這裡用斷言寫死，哪天有人「順手」加了 trigger 讓它自動減，這支會提醒要同步改文件與呼叫端。
+    let before_delete: Vec<_> = {
+        let mut v = Vec::new();
+        for pair in &m1c.pairs {
+            v.push((*pair, count(store, *pair).await?));
+        }
+        v
+    };
+    if !store.delete_document(doc1.id).await? {
+        return Err(fail("刪 doc1 應回 true"));
+    }
+    if !store
+        .list_document_chunk_entities(doc1.id)
+        .await?
+        .is_empty()
+        || store.get_mapping_state(doc1.id).await?.is_some()
+    {
+        return Err(fail("刪文件後 chunk_entities／state 應被 FK CASCADE 清掉"));
+    }
+    for (pair, n) in before_delete {
+        if count(store, pair).await? != n {
+            return Err(fail(format!(
+                "刪文件後 {pair:?} 的 document_count 變了（預期 CASCADE 不減計數，維持 {n}）"
+            )));
+        }
+    }
+    // 文件沒了，它的配對貢獻（chunk_entity_pairs）也被 CASCADE 帶走：clear 已無從減起 → no-op。
+    if store.clear_document_mapping(doc1.id).await? != MappingDelta::default() {
+        return Err(fail("對已刪除的文件 clear 應是 no-op"));
+    }
+    // 寫入不存在的文件 → NotFound，不建任何列。
+    match store
+        .replace_document_mapping(&cooc_mapping(doc1.id, chunk1, &ents[0..2], &[p(0, 1)], 8))
+        .await
+    {
+        Err(StorageError::NotFound { .. }) => {}
+        other => {
+            return Err(fail(format!(
+                "寫入不存在的文件應回 NotFound，實際 {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 並發：多份文件同時貢獻同一對、同時拿掉同一對，計數要正確；同一份文件被多個 worker
+/// 同時處理同一個 mapping，結果仍冪等（只有一個 delta 有 +1）。
+pub async fn assert_chunk_entity_concurrent<S>(
+    store: &S,
+    writers: usize,
+) -> Result<(), StorageError>
+where
+    S: RelationalStore + ChunkEntityStore + Clone + Send + Sync + 'static,
+{
+    fn fail(message: impl Into<String>) -> StorageError {
+        StorageError::Unknown {
+            backend: "conformance",
+            message: message.into(),
+        }
+    }
+    async fn join_all<T: Send + 'static>(
+        handles: Vec<tokio::task::JoinHandle<Result<T, StorageError>>>,
+    ) -> Result<Vec<T>, StorageError> {
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            out.push(h.await.map_err(|e| fail(format!("task panic：{e}")))??);
+        }
+        Ok(out)
+    }
+
+    let (ea, eb) = (tx_entity("cooc-conc-a"), tx_entity("cooc-conc-b"));
+    store.put_entity(&ea).await?;
+    store.put_entity(&eb).await?;
+    let pair = EntityPair::new(ea.id, eb.id).expect("不同實體");
+    let mut docs = Vec::with_capacity(writers);
+    for i in 0..writers {
+        let d = cooc_document(&format!("conc-{i}"));
+        store.put_document(&d).await?;
+        docs.push(d.id);
+    }
+
+    // 不同文件同時 +1。
+    let handles = docs
+        .iter()
+        .map(|doc| {
+            let s = store.clone();
+            let m = cooc_mapping(*doc, Uuid::now_v7(), &[ea.id, eb.id], &[pair], 1);
+            tokio::spawn(async move { s.replace_document_mapping(&m).await })
+        })
+        .collect();
+    join_all(handles).await?;
+    let n = store
+        .get_cooccurrence(pair)
+        .await?
+        .map_or(0, |c| c.document_count);
+    if n as usize != writers {
+        return Err(fail(format!(
+            "{writers} 份文件同時貢獻同一對，count 應為 {writers}，實際 {n}"
+        )));
+    }
+
+    // 同一份文件被多個 worker 同時重送同一個 mapping：計數不變、沒有任何 delta。
+    let resend = cooc_mapping(docs[0], Uuid::now_v7(), &[ea.id, eb.id], &[pair], 1);
+    let handles = (0..writers)
+        .map(|_| {
+            let (s, m) = (store.clone(), resend.clone());
+            tokio::spawn(async move { s.replace_document_mapping(&m).await })
+        })
+        .collect();
+    let deltas = join_all(handles).await?;
+    if deltas.iter().any(|d| *d != MappingDelta::default()) {
+        return Err(fail(format!(
+            "同一份文件並發重送應全是空 delta，實際 {deltas:?}"
+        )));
+    }
+    let n = store
+        .get_cooccurrence(pair)
+        .await?
+        .map_or(0, |c| c.document_count);
+    if n as usize != writers {
+        return Err(fail(format!("並發重送後 count 應維持 {writers}，實際 {n}")));
+    }
+
+    // 不同文件同時 −1：最後歸零刪列，且恰好一個 delta 回報 pairs_deleted。
+    let handles = docs
+        .iter()
+        .map(|doc| {
+            let (s, doc) = (store.clone(), *doc);
+            tokio::spawn(async move { s.clear_document_mapping(doc).await })
+        })
+        .collect();
+    let deltas = join_all(handles).await?;
+    if store.get_cooccurrence(pair).await?.is_some() {
+        return Err(fail("所有文件都拿掉該對後應刪列"));
+    }
+    let deleted = deltas
+        .iter()
+        .filter(|d| d.pairs_deleted == vec![pair])
+        .count();
+    if deleted != 1 || deltas.iter().any(|d| d.pairs_removed != vec![pair]) {
+        return Err(fail(format!(
+            "並發 clear：應每個都 removed、恰一個 deleted，實際 {deltas:?}"
+        )));
+    }
+
+    // 同一份新文件從零開始被多個 worker 同時寫：只能有一個 +1。
+    let fresh = cooc_document("conc-fresh");
+    store.put_document(&fresh).await?;
+    let first = cooc_mapping(fresh.id, Uuid::now_v7(), &[ea.id, eb.id], &[pair], 2);
+    let handles = (0..writers)
+        .map(|_| {
+            let (s, m) = (store.clone(), first.clone());
+            tokio::spawn(async move { s.replace_document_mapping(&m).await })
+        })
+        .collect();
+    let deltas = join_all(handles).await?;
+    let adders = deltas
+        .iter()
+        .filter(|d| d.pairs_added == vec![pair])
+        .count();
+    let n = store
+        .get_cooccurrence(pair)
+        .await?
+        .map_or(0, |c| c.document_count);
+    if adders != 1 || n != 1 {
+        return Err(fail(format!(
+            "同一份文件並發首次寫入：應恰一個 +1、count=1，實際 adders={adders}、count={n}"
+        )));
     }
     Ok(())
 }

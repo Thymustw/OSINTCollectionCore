@@ -1,0 +1,18 @@
+[package]
+name = "cooccurrence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "段落 ↔ 實體對應與共現配對規則（ADR-016 D9，M2）。純計算，不碰 I/O：輸入抽取位置與段落區間，輸出 storage-core 的 DocumentMapping"
+
+[dependencies]
+chrono = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+storage-core = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

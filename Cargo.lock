@@ -907,6 +907,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cooccurrence"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "storage-core",
+ "uuid",
+]
+
+[[package]]
 name = "core-api"
 version = "0.1.0"
 dependencies = [

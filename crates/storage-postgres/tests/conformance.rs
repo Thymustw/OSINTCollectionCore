@@ -273,3 +273,24 @@ async fn postgres_chunk_store_contract() {
         .await
         .expect("chunk store：整批取代／重切縮短／冪等／輸入檢查／FK CASCADE");
 }
+
+#[tokio::test]
+async fn postgres_chunk_entity_store_contract() {
+    // 一次性 DB：cooccurrence_stats 是全表計數，比前後差值不受其他測試干擾。
+    let (store, _dsn, _db) = connect().await;
+    storage_core::conformance::assert_chunk_entity_store(&store)
+        .await
+        .expect("chunk entity store：diff-replace 計數／冪等／clear／輸入檢查／分頁／對帳／CASCADE 不減計數");
+}
+
+/// 多個 task 同時對不同文件寫同一對、同時清同一對、同時重送同一份文件：計數必須正確且冪等。
+/// writers=4：TestDatabase 的池子是 5 條，留一條給斷言用的查詢，不讓測試卡在連線池等待。
+#[tokio::test]
+async fn postgres_chunk_entity_concurrent_writers_keep_counts_exact() {
+    let (store, _dsn, _db) = connect().await;
+    for round in 0..5 {
+        storage_core::conformance::assert_chunk_entity_concurrent(&store, 4)
+            .await
+            .unwrap_or_else(|err| panic!("第 {round} 輪並發共現寫入：{err}"));
+    }
+}

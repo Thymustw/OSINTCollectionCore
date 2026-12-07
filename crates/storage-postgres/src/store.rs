@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,12 +20,14 @@ use sqlx::Row;
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use storage_core::codec::encode_enum;
 use storage_core::{
-    BudgetConsumption, CandidateDiscoveryOutcome, CanonicalStore, CapabilityDescriptor, ChunkStats,
-    ChunkStore, CollectionDailyUsage, ConnectorRunStateUpdate, DailyUsage, DocumentChunk,
-    EventOutboxStore, HealthProvider, JobPurgeFilter, OutboxEvent,
-    RECLAIM_ORPHAN_COLLECT_JOB_ERROR, RECLAIM_ORPHAN_JOB_ERROR, RelationalStore, SimhashCandidate,
-    StorageAdapter, StorageError, StorageHealth, Transaction, TransactionalStore,
-    clamp_chunk_list_limit, clamp_outbox_limit, validate_chunks,
+    BudgetConsumption, COOCCURRENCE_LIST_LIMIT_MAX, CandidateDiscoveryOutcome, CanonicalStore,
+    CapabilityDescriptor, ChunkEntity, ChunkEntitySource, ChunkEntityStore, ChunkStats, ChunkStore,
+    CollectionDailyUsage, ConnectorRunStateUpdate, CooccurrenceStats, DailyUsage, DocumentChunk,
+    DocumentMapping, EntityCooccurrence, EntityPair, EventOutboxStore, HealthProvider,
+    JobPurgeFilter, MappingDelta, MappingState, OutboxEvent, RECLAIM_ORPHAN_COLLECT_JOB_ERROR,
+    RECLAIM_ORPHAN_JOB_ERROR, RelationalStore, SimhashCandidate, StorageAdapter, StorageError,
+    StorageHealth, Transaction, TransactionalStore, clamp_chunk_list_limit, clamp_outbox_limit,
+    pair_set_diff, validate_chunks, validate_mapping,
 };
 use uuid::Uuid;
 
@@ -3761,4 +3764,481 @@ fn i32_of(value: u32, field: &str) -> Result<i32, StorageError> {
     i32::try_from(value).map_err(|_| StorageError::Configuration {
         message: format!("段落欄位 {field}={value} 超過 INTEGER 上限"),
     })
+}
+
+/// u32 → INTEGER（共現表用）。超過 i32 上限回 Configuration。
+fn cooc_i32(value: u32, field: &str) -> Result<i32, StorageError> {
+    i32::try_from(value).map_err(|_| StorageError::Configuration {
+        message: format!("共現欄位 {field}={value} 超過 INTEGER 上限"),
+    })
+}
+
+fn cooc_u32(value: i32, field: &str) -> Result<u32, StorageError> {
+    u32::try_from(value).map_err(|_| StorageError::CorruptionSuspected {
+        message: format!("{field}={value} 是負數，違反 CHECK"),
+    })
+}
+
+/// `replace_document_mapping`／`clear_document_mapping` 共用的本體，跑在呼叫端給的交易連線上。
+/// `mapping = None` 代表清除（新集合為空，且刪掉 `chunk_entity_state`）。
+///
+/// **同一份文件的並發**：先對 `documents` 那一列取 `FOR NO KEY UPDATE`，同一份文件的兩個 worker
+/// 在這裡排隊，後到的那個讀到的「舊配對集合」已經是先到者 commit 後的結果，所以重送是 no-op、
+/// 不會兩邊都 +1。選列鎖而不選 advisory lock：鎖的對象就是文件本身、不必另外約定 key 空間，
+/// 也不會有雜湊碰撞讓不相干的文件互等；文件不存在時查詢直接回空，不用另外判斷。
+/// 用 `NO KEY UPDATE` 而不是 `UPDATE`：前者不擋其他表 FK 檢查取的 `KEY SHARE`
+/// （例如同時有人對這份文件寫 `document_chunks`），只擋同等級的鎖與對 documents 的 UPDATE。
+///
+/// **不同文件改同一對**：計數更新一律先 `SELECT … FOR UPDATE` 鎖住該對再決定 −1／刪列，
+/// +1 走 `ON CONFLICT DO UPDATE`（原子）。所有碰到的配對依 (a, b) 升序處理，
+/// 兩個交易取列鎖的順序一致，不會互相死結。
+async fn pg_apply_document_mapping(
+    conn: &mut sqlx::PgConnection,
+    document_id: Uuid,
+    mapping: Option<&DocumentMapping>,
+) -> Result<MappingDelta, StorageError> {
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM documents WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(document_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_sqlx)?;
+    if locked.is_none() {
+        return match mapping {
+            Some(_) => Err(StorageError::NotFound {
+                message: format!("文件 {document_id} 不存在，無法寫入段落實體對應"),
+            }),
+            // 文件已刪：它的 chunk_entity_pairs 已被 CASCADE 帶走，沒有東西可以清。
+            None => Ok(MappingDelta::default()),
+        };
+    }
+
+    let old_rows: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT entity_a, entity_b FROM chunk_entity_pairs WHERE document_id = $1")
+            .bind(document_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(map_sqlx)?;
+    let mut old = BTreeSet::new();
+    for (a, b) in old_rows {
+        old.insert(
+            EntityPair::new(a, b).ok_or_else(|| StorageError::CorruptionSuspected {
+                message: format!("chunk_entity_pairs 有自環 ({a}, {b})，違反 CHECK"),
+            })?,
+        );
+    }
+    let empty = BTreeSet::new();
+    let new = mapping.map_or(&empty, |m| &m.pairs);
+    let (added, removed) = pair_set_diff(&old, new);
+
+    sqlx::query("DELETE FROM chunk_entities WHERE document_id = $1")
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+    sqlx::query("DELETE FROM chunk_entity_pairs WHERE document_id = $1")
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+
+    let now = match mapping {
+        Some(m) => m.state.mapped_at,
+        None => Utc::now(),
+    };
+    if let Some(m) = mapping {
+        if !m.entities.is_empty() {
+            let mut chunk_ids = Vec::with_capacity(m.entities.len());
+            let mut entity_ids = Vec::with_capacity(m.entities.len());
+            let mut sources = Vec::with_capacity(m.entities.len());
+            let mut mentions = Vec::with_capacity(m.entities.len());
+            let mut firsts = Vec::with_capacity(m.entities.len());
+            for e in &m.entities {
+                chunk_ids.push(e.chunk_id);
+                entity_ids.push(e.entity_id);
+                sources.push(e.source.as_str().to_string());
+                mentions.push(cooc_i32(e.mention_count, "mention_count")?);
+                firsts.push(cooc_i32(e.first_char, "first_char")?);
+            }
+            sqlx::query(
+                r#"
+                INSERT INTO chunk_entities
+                    (chunk_id, document_id, entity_id, source, mention_count, first_char)
+                SELECT c, $1, e, s, m, f
+                FROM UNNEST($2::uuid[], $3::uuid[], $4::text[], $5::int4[], $6::int4[])
+                     AS t(c, e, s, m, f)
+                "#,
+            )
+            .bind(document_id)
+            .bind(&chunk_ids)
+            .bind(&entity_ids)
+            .bind(&sources)
+            .bind(&mentions)
+            .bind(&firsts)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx)?;
+        }
+        if !m.pairs.is_empty() {
+            let a: Vec<Uuid> = m.pairs.iter().map(EntityPair::a).collect();
+            let b: Vec<Uuid> = m.pairs.iter().map(EntityPair::b).collect();
+            sqlx::query(
+                r#"
+                INSERT INTO chunk_entity_pairs (document_id, entity_a, entity_b)
+                SELECT $1, a, b FROM UNNEST($2::uuid[], $3::uuid[]) AS t(a, b)
+                "#,
+            )
+            .bind(document_id)
+            .bind(&a)
+            .bind(&b)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx)?;
+        }
+    }
+
+    // 依 (a, b) 升序處理所有碰到的配對（取列鎖順序一致 → 不死結）。
+    let added_set: BTreeSet<EntityPair> = added.iter().copied().collect();
+    let removed_set: BTreeSet<EntityPair> = removed.iter().copied().collect();
+    let mut delta = MappingDelta {
+        pairs_added: added,
+        pairs_removed: removed,
+        pairs_deleted: Vec::new(),
+    };
+    let touched: BTreeSet<EntityPair> = old.union(new).copied().collect();
+    for pair in touched {
+        if added_set.contains(&pair) {
+            sqlx::query(
+                r#"
+                INSERT INTO entity_cooccurrences
+                    (entity_a, entity_b, document_count, first_seen, last_seen)
+                VALUES ($1, $2, 1, $3, $3)
+                ON CONFLICT (entity_a, entity_b) DO UPDATE SET
+                    document_count = entity_cooccurrences.document_count + 1,
+                    first_seen = LEAST(entity_cooccurrences.first_seen, EXCLUDED.first_seen),
+                    last_seen = GREATEST(entity_cooccurrences.last_seen, EXCLUDED.last_seen)
+                "#,
+            )
+            .bind(pair.a())
+            .bind(pair.b())
+            .bind(now)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx)?;
+        } else if removed_set.contains(&pair) {
+            // 先鎖列再決定：只用「UPDATE … WHERE count > 1」＋「DELETE … WHERE count = 1」兩句的話，
+            // 兩句之間別的交易可能改了計數，會撞 CHECK (document_count >= 1) 或漏刪。
+            let count: Option<i32> = sqlx::query_scalar(
+                "SELECT document_count FROM entity_cooccurrences \
+                 WHERE entity_a = $1 AND entity_b = $2 FOR UPDATE",
+            )
+            .bind(pair.a())
+            .bind(pair.b())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_sqlx)?;
+            match count {
+                Some(n) if n > 1 => {
+                    sqlx::query(
+                        "UPDATE entity_cooccurrences SET document_count = document_count - 1 \
+                         WHERE entity_a = $1 AND entity_b = $2",
+                    )
+                    .bind(pair.a())
+                    .bind(pair.b())
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx)?;
+                }
+                // 歸零刪列。列本來就不在（計數漂移，例如文件曾被直接刪除後重建）也當成已刪，
+                // 讓投影把邊拿掉；投影本來就會回 PG 重讀。
+                _ => {
+                    sqlx::query(
+                        "DELETE FROM entity_cooccurrences WHERE entity_a = $1 AND entity_b = $2",
+                    )
+                    .bind(pair.a())
+                    .bind(pair.b())
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx)?;
+                    delta.pairs_deleted.push(pair);
+                }
+            }
+        } else {
+            // 兩邊都有：只推進 last_seen（不往回）。重送同一份 mapped_at 不變 → 值不變。
+            sqlx::query(
+                "UPDATE entity_cooccurrences SET last_seen = GREATEST(last_seen, $3) \
+                 WHERE entity_a = $1 AND entity_b = $2",
+            )
+            .bind(pair.a())
+            .bind(pair.b())
+            .bind(now)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx)?;
+        }
+    }
+
+    match mapping {
+        Some(m) => {
+            let s = &m.state;
+            sqlx::query(
+                r#"
+                INSERT INTO chunk_entity_state (
+                    document_id, chunk_strategy, chunk_strategy_version, chunk_ids_hash,
+                    extractor_version, mapper_version, skipped_chunks, mapped_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (document_id) DO UPDATE SET
+                    chunk_strategy = EXCLUDED.chunk_strategy,
+                    chunk_strategy_version = EXCLUDED.chunk_strategy_version,
+                    chunk_ids_hash = EXCLUDED.chunk_ids_hash,
+                    extractor_version = EXCLUDED.extractor_version,
+                    mapper_version = EXCLUDED.mapper_version,
+                    skipped_chunks = EXCLUDED.skipped_chunks,
+                    mapped_at = EXCLUDED.mapped_at
+                "#,
+            )
+            .bind(document_id)
+            .bind(&s.chunk_strategy)
+            .bind(cooc_i32(
+                s.chunk_strategy_version,
+                "chunk_strategy_version",
+            )?)
+            .bind(&s.chunk_ids_hash)
+            .bind(&s.extractor_version)
+            .bind(cooc_i32(s.mapper_version, "mapper_version")?)
+            .bind(cooc_i32(s.skipped_chunks, "skipped_chunks")?)
+            .bind(s.mapped_at)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx)?;
+        }
+        None => {
+            sqlx::query("DELETE FROM chunk_entity_state WHERE document_id = $1")
+                .bind(document_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx)?;
+        }
+    }
+    Ok(delta)
+}
+
+fn pg_cooccurrence_row(row: &PgRow) -> Result<EntityCooccurrence, StorageError> {
+    let a: Uuid = row.try_get("entity_a").map_err(map_sqlx)?;
+    let b: Uuid = row.try_get("entity_b").map_err(map_sqlx)?;
+    let pair = EntityPair::new(a, b)
+        .filter(|p| p.a() == a)
+        .ok_or_else(|| StorageError::CorruptionSuspected {
+            message: format!("entity_cooccurrences ({a}, {b}) 不滿足 a < b，違反 CHECK"),
+        })?;
+    Ok(EntityCooccurrence {
+        pair,
+        document_count: cooc_u32(
+            row.try_get("document_count").map_err(map_sqlx)?,
+            "document_count",
+        )?,
+        first_seen: row.try_get("first_seen").map_err(map_sqlx)?,
+        last_seen: row.try_get("last_seen").map_err(map_sqlx)?,
+    })
+}
+
+/// 段落 ↔ 實體對應與共現（ADR-016 D9）。SQL 只在這個 adapter 裡。
+#[async_trait]
+impl ChunkEntityStore for PostgresCanonicalStore {
+    async fn replace_document_mapping(
+        &self,
+        mapping: &DocumentMapping,
+    ) -> Result<MappingDelta, StorageError> {
+        validate_mapping(mapping)?;
+        // 交易寫法同 replace_document_chunks：已綁交易就沿用，否則自開。
+        let mut own_tx = match &self.tx {
+            Some(_) => None,
+            None => Some(self.pool.begin().await.map_err(map_sqlx)?),
+        };
+        let mut bound = match &self.tx {
+            Some(tx) => Some(tx.lock().await),
+            None => None,
+        };
+        let conn: &mut sqlx::PgConnection = match (&mut own_tx, &mut bound) {
+            (Some(tx), _) => tx,
+            (None, Some(guard)) => guard,
+            (None, None) => unreachable!("tx 與 own_tx 恰有一個"),
+        };
+        let delta = pg_apply_document_mapping(conn, mapping.document_id, Some(mapping)).await?;
+        drop(bound);
+        if let Some(tx) = own_tx {
+            tx.commit().await.map_err(map_sqlx)?;
+        }
+        Ok(delta)
+    }
+
+    async fn clear_document_mapping(
+        &self,
+        document_id: Uuid,
+    ) -> Result<MappingDelta, StorageError> {
+        let mut own_tx = match &self.tx {
+            Some(_) => None,
+            None => Some(self.pool.begin().await.map_err(map_sqlx)?),
+        };
+        let mut bound = match &self.tx {
+            Some(tx) => Some(tx.lock().await),
+            None => None,
+        };
+        let conn: &mut sqlx::PgConnection = match (&mut own_tx, &mut bound) {
+            (Some(tx), _) => tx,
+            (None, Some(guard)) => guard,
+            (None, None) => unreachable!("tx 與 own_tx 恰有一個"),
+        };
+        let delta = pg_apply_document_mapping(conn, document_id, None).await?;
+        drop(bound);
+        if let Some(tx) = own_tx {
+            tx.commit().await.map_err(map_sqlx)?;
+        }
+        Ok(delta)
+    }
+
+    async fn list_document_chunk_entities(
+        &self,
+        document_id: Uuid,
+    ) -> Result<Vec<ChunkEntity>, StorageError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT chunk_id, document_id, entity_id, source, mention_count, first_char
+            FROM chunk_entities
+            WHERE document_id = $1
+            ORDER BY chunk_id ASC, entity_id ASC, source ASC
+            "#,
+        )
+        .bind(document_id)
+        .fetch_all(self.conn().await?.as_mut())
+        .await
+        .map_err(map_sqlx)?;
+        rows.iter()
+            .map(|row| {
+                Ok(ChunkEntity {
+                    chunk_id: row.try_get("chunk_id").map_err(map_sqlx)?,
+                    document_id: row.try_get("document_id").map_err(map_sqlx)?,
+                    entity_id: row.try_get("entity_id").map_err(map_sqlx)?,
+                    source: ChunkEntitySource::parse(
+                        &row.try_get::<String, _>("source").map_err(map_sqlx)?,
+                    )?,
+                    mention_count: cooc_u32(
+                        row.try_get("mention_count").map_err(map_sqlx)?,
+                        "chunk_entities.mention_count",
+                    )?,
+                    first_char: cooc_u32(
+                        row.try_get("first_char").map_err(map_sqlx)?,
+                        "chunk_entities.first_char",
+                    )?,
+                })
+            })
+            .collect()
+    }
+
+    async fn get_mapping_state(
+        &self,
+        document_id: Uuid,
+    ) -> Result<Option<MappingState>, StorageError> {
+        let row = sqlx::query(
+            r#"
+            SELECT chunk_strategy, chunk_strategy_version, chunk_ids_hash, extractor_version,
+                   mapper_version, skipped_chunks, mapped_at
+            FROM chunk_entity_state
+            WHERE document_id = $1
+            "#,
+        )
+        .bind(document_id)
+        .fetch_optional(self.conn().await?.as_mut())
+        .await
+        .map_err(map_sqlx)?;
+        row.map(|row| {
+            Ok(MappingState {
+                chunk_strategy: row.try_get("chunk_strategy").map_err(map_sqlx)?,
+                chunk_strategy_version: cooc_u32(
+                    row.try_get("chunk_strategy_version").map_err(map_sqlx)?,
+                    "chunk_entity_state.chunk_strategy_version",
+                )?,
+                chunk_ids_hash: row.try_get("chunk_ids_hash").map_err(map_sqlx)?,
+                extractor_version: row.try_get("extractor_version").map_err(map_sqlx)?,
+                mapper_version: cooc_u32(
+                    row.try_get("mapper_version").map_err(map_sqlx)?,
+                    "chunk_entity_state.mapper_version",
+                )?,
+                skipped_chunks: cooc_u32(
+                    row.try_get("skipped_chunks").map_err(map_sqlx)?,
+                    "chunk_entity_state.skipped_chunks",
+                )?,
+                mapped_at: row.try_get("mapped_at").map_err(map_sqlx)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn get_cooccurrence(
+        &self,
+        pair: EntityPair,
+    ) -> Result<Option<EntityCooccurrence>, StorageError> {
+        let row = sqlx::query(
+            r#"
+            SELECT entity_a, entity_b, document_count, first_seen, last_seen
+            FROM entity_cooccurrences
+            WHERE entity_a = $1 AND entity_b = $2
+            "#,
+        )
+        .bind(pair.a())
+        .bind(pair.b())
+        .fetch_optional(self.conn().await?.as_mut())
+        .await
+        .map_err(map_sqlx)?;
+        row.as_ref().map(pg_cooccurrence_row).transpose()
+    }
+
+    async fn list_cooccurrences(
+        &self,
+        after: Option<EntityPair>,
+        limit: u32,
+    ) -> Result<Vec<EntityCooccurrence>, StorageError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT entity_a, entity_b, document_count, first_seen, last_seen
+            FROM entity_cooccurrences
+            WHERE ($1::uuid IS NULL OR (entity_a, entity_b) > ($1, $2::uuid))
+            ORDER BY entity_a ASC, entity_b ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(after.map(|p| p.a()))
+        .bind(after.map(|p| p.b()))
+        .bind(i64::from(limit.clamp(1, COOCCURRENCE_LIST_LIMIT_MAX)))
+        .fetch_all(self.conn().await?.as_mut())
+        .await
+        .map_err(map_sqlx)?;
+        rows.iter().map(pg_cooccurrence_row).collect()
+    }
+
+    async fn cooccurrence_stats(&self) -> Result<CooccurrenceStats, StorageError> {
+        let (mapped, skipped, chunk_entities, orphans, pairs): (i64, i64, i64, i64, i64) =
+            sqlx::query_as(
+                r#"
+                SELECT
+                    (SELECT count(*) FROM chunk_entity_state),
+                    (SELECT COALESCE(sum(skipped_chunks), 0)::int8 FROM chunk_entity_state),
+                    (SELECT count(*) FROM chunk_entities),
+                    (SELECT count(*) FROM chunk_entities ce
+                       WHERE NOT EXISTS (SELECT 1 FROM document_chunks dc WHERE dc.id = ce.chunk_id)),
+                    (SELECT count(*) FROM entity_cooccurrences)
+                "#,
+            )
+            .fetch_one(self.conn().await?.as_mut())
+            .await
+            .map_err(map_sqlx)?;
+        let u = |v: i64| u64::try_from(v).unwrap_or(0);
+        Ok(CooccurrenceStats {
+            mapped_documents: u(mapped),
+            chunk_entities: u(chunk_entities),
+            pairs: u(pairs),
+            orphan_chunk_entities: u(orphans),
+            skipped_chunks: u(skipped),
+        })
+    }
 }

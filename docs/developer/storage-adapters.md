@@ -49,6 +49,7 @@ Domain 只依賴 `storage-core`。具體 adapter 由 bootstrap／composition 注
 | `TransactionalStore` | postgres + sqlite | 跨表交易（V0.2 Phase 0e）。見下方「`TransactionalStore`」 |
 | `EventOutboxStore` | postgres + sqlite | V0.3 transactional outbox（migration `0020`）。見下方「`EventOutboxStore`」 |
 | `ChunkStore` | postgres + sqlite | 段落（ADR-016 D5，migration `0021`）。見下方「`ChunkStore`」 |
+| `ChunkEntityStore` | postgres + sqlite | 段落 ↔ 實體對應與實體共現（ADR-016 D9，migration `0022`）。見下方「`ChunkEntityStore`」 |
 | `CanonicalWriteStore` | postgres + sqlite | `TransactionalStore + EventOutboxStore` 的 blanket。給「業務寫入與事件列同一交易」的呼叫端 |
 | `RelationalStore` | postgres + sqlite | V0.1 18 張表的 CRUD；`put_*` = upsert；含 `source_network_rules`。V0.2 Phase 0c 另加 migration `0007` 的五張表；Phase 1e 再加 `0008`（`entities.merged_into`、`merge_history.merged_relationships`）；Phase 3 Step 1 再加 `0010`（`embeddings` metadata，`put_embedding` **不是** upsert）與 `0011`（`duplicate_groups.model`）；ADR-012 Step 0 再加 `0012`（`merge_history.auto_approval_audit`）。見 `schema-v0.2.md` |
 | `SearchStore` | `storage-opensearch`；mock：`storage_core::mock::MockSearchStore` | OpenSearch 文件索引／查詢（`index`／`bulk_index`／`bulk_upsert_fields`／`query`／`search`／`delete`／`update_fields`／`vector_search`） |
@@ -243,7 +244,7 @@ migrations/postgres/   Core canonical（sqlx migrate；adapter 也可 `PostgresC
 migrations/sqlite/     Embedded / App / projection（`SqliteEmbeddedStore::migrate`）
 ```
 
-SQLite schema 語意對齊 PostgreSQL，但不共用同一份 SQL（無 JSONB / TIMESTAMPTZ）。見 `docs/developer/schema-v0.1.md`；V0.2 的 `0007`（Entity Resolution + `failed_events`）、`0008`（Entity Merge 欄位）與 `0009`（`entity_identifiers.normalized_value` 單欄索引）見 `docs/developer/schema-v0.2.md`。`0021`（`document_chunks`）見下方「`ChunkStore`」。
+SQLite schema 語意對齊 PostgreSQL，但不共用同一份 SQL（無 JSONB / TIMESTAMPTZ）。見 `docs/developer/schema-v0.1.md`；V0.2 的 `0007`（Entity Resolution + `failed_events`）、`0008`（Entity Merge 欄位）與 `0009`（`entity_identifiers.normalized_value` 單欄索引）見 `docs/developer/schema-v0.2.md`。`0021`（`document_chunks`）見下方「`ChunkStore`」；`0022`（`chunk_entities` 等四張共現表）見下方「`ChunkEntityStore`」。
 
 ## `RelationalStore` 的 V0.2 方法（Phase 0c）
 
@@ -641,6 +642,81 @@ adapter 測試：
 
 conformance：`storage_core::conformance::assert_chunk_store`（寫入讀回、冪等重寫、重切縮短、兩種錯誤輸入被拒且不動資料、空批次、FK CASCADE、分頁升序與游標）。
 postgres 在 `TestDatabase` 裡跑（`postgres_chunk_store_contract`），sqlite 用一次性檔（`sqlite_chunk_store_contract`）。
+
+## `ChunkEntityStore`（ADR-016 D9 段落實體共現，migration `0022`，2026-12-07）
+
+介面與型別在 `crates/storage-core/src/cooccurrence.rs`（trait 的 doc comment 就是規格）。
+**配對規則不在 storage**：哪些段落算、哪些配對要排除，由呼叫端的純函式庫算好整份交進來；
+storage 只負責用新結果取代整份文件的舊結果，並對 `document_count` 加減 1。獨立 capability，沒有塞進 `RelationalStore`。
+
+### 四張表
+
+| 表 | 用途 |
+|---|---|
+| `chunk_entities` | 哪個段落提到哪個實體、幾次（`mention_count ≥ 1`）、第一次出現的串接文字字元 offset。PK `(chunk_id, entity_id, source)`，`source ∈ {extraction, gazetteer}` |
+| `chunk_entity_pairs` | 每份文件**貢獻了哪些配對**（`entity_a < entity_b`）。`replace_document_mapping` 從這裡讀舊集合做差集 |
+| `entity_cooccurrences` | 兩個實體在幾份文件的同一段一起出現（`document_count ≥ 1`，歸零就刪列）、`first_seen`／`last_seen` |
+| `chunk_entity_state` | 每份文件的對應是用哪一版段落（`chunk_ids_hash`）／抽取／mapper 算的、跳過幾段，給對帳判斷是否過時 |
+
+為什麼要另存 `chunk_entity_pairs`，而不是從 `chunk_entities` 重推舊配對：配對規則（衍生配對排除、
+單段超過 K 跳過）在呼叫端、而且會改版，重推的結果不保證等於當初 +1 的那一組，計數就會漂移。
+
+### diff-replace 語意
+
+| 方法 | 契約 |
+|---|---|
+| `replace_document_mapping(mapping)` | **一個交易**：鎖文件列 → 讀舊配對集合 → `pair_set_diff` → 刪舊 `chunk_entities`／`chunk_entity_pairs`、寫新的 → 舊有新無 `−1`（歸零刪列，記進 `pairs_deleted`）、新有舊無 `+1`（不存在就建，`first_seen = mapped_at`）、兩邊都有只把 `last_seen` 往後推 → upsert `chunk_entity_state`。輸入檢查（`validate_mapping`）失敗回 `Configuration`、什麼都不寫；文件不存在回 `NotFound` |
+| `clear_document_mapping(document_id)` | 等同「新集合為空」的 replace，外加刪 `chunk_entity_state`。文件已不存在時是 no-op |
+| `list_document_chunk_entities` | 依 `chunk_id`、`entity_id` 升序 |
+| `get_cooccurrence(pair)` | 不存在或已歸零回 `None` |
+| `list_cooccurrences(after, limit)` | 依 `(entity_a, entity_b)` 升序 keyset 分頁，`limit` 夾在 1..=1000 |
+| `cooccurrence_stats()` | 已對應文件數、對應列數、配對數、**孤兒對應數**（`chunk_id` 不在 `document_chunks`）、跳過段數 |
+
+**同一個 mapping 重送 → delta 全空、計數不變。** 所以事件重送是 no-op。
+
+兩邊都有的配對只把 `last_seen` 往後推（`GREATEST`／`max`），不會往回拉：舊事件晚到時不會把時間倒退。
+
+### 兩個做錯了不會報錯的規則
+
+**`chunk_entities.chunk_id` 刻意不設 FK 到 `document_chunks`。** 重切段落時 `replace_document_chunks`
+會整批刪掉舊段落：若有 `ON DELETE CASCADE`，對應列被靜默刪掉，但 `chunk_entity_pairs` 與
+`entity_cooccurrences` 的計數不會跟著減；若是不帶 CASCADE 的 FK，重切段落會直接失敗。
+現在的做法是讓舊對應暫時留著（孤兒），由 `cooccurrence_stats().orphan_chunk_entities` 回報，
+下一次 `replace_document_mapping` 整份取代時自然清掉。
+
+**刪文件前要先呼叫 `clear_document_mapping`。** `document_id` 的 FK 是 `ON DELETE CASCADE`，
+刪文件會帶走 `chunk_entities`／`chunk_entity_pairs`／`chunk_entity_state`，但 `entity_cooccurrences`
+是跨文件彙總，沒有 `document_id` 可以 CASCADE，它的 `document_count` **不會**減。
+沒先 clear 就刪，計數會永遠多 1（而且之後 clear 也救不回來，因為貢獻紀錄已經被 CASCADE 刪了）。
+conformance 用斷言把「CASCADE 不減計數」寫死。
+
+### entity FK
+
+`entity_id`、`entity_a`／`entity_b` 都 `REFERENCES entities (id)`、不帶 CASCADE，照 `entity_extractions`（0001）
+與同為無向實體配對的 `resolution_candidates`（0007）的慣例。`relationships` 沒有 FK 是因為它的兩端是多型
+`object_id`，不適用。實體在正式流程不刪列（merge 只寫 `merged_into`），FK 不會擋到正常操作；
+真的要刪實體時會被擋下，而不是留下指向不存在實體的配對、讓投影畫出幽靈邊。
+
+### 並發
+
+- **同一份文件被兩個 worker 同時處理**：postgres 在交易開頭對 `documents` 那一列取
+  `SELECT … FOR NO KEY UPDATE`，後到的那個等先到的 commit 後才讀舊集合，所以重送不會兩邊都 +1。
+  選列鎖而不選 advisory lock：鎖的對象就是文件本身，不用另外約定 key 空間，也不會雜湊碰撞讓不相干的文件互等。
+  用 `NO KEY UPDATE` 而不是 `UPDATE`：前者不擋其他表 FK 檢查取的 `KEY SHARE`（例如同時寫 `document_chunks`）。
+  實測：拿掉這個鎖，並發測試會在第 0 輪撞 `chunk_entities_pkey` 失敗。
+- **兩份不同文件同時改同一對**：`+1` 走 `INSERT … ON CONFLICT DO UPDATE SET document_count = document_count + 1`（原子）；
+  `−1` 先 `SELECT … FOR UPDATE` 鎖住該對再決定減一或刪列（不這樣做的話，「減一」與「歸零刪列」兩句之間別的交易可能改了計數，
+  會撞 `CHECK (document_count >= 1)` 或漏刪）。每個交易都依 `(a, b)` 升序處理配對，取列鎖順序一致，不會死結。
+- **sqlite**：單寫者。自開交易用 `BEGIN IMMEDIATE`，一開始就拿寫鎖；deferred 交易「先讀後寫」在 WAL 多連線下
+  升級寫鎖時可能直接回 `SQLITE_BUSY`（`busy_timeout` 不涵蓋這種情況）。
+
+conformance：`storage_core::conformance::assert_chunk_entity_store`（新增 +1、重送冪等、兩份文件同一對 2→1→刪列、
+`clear` 遞減、兩種錯誤輸入不寫入、keyset 分頁、`get_mapping_state`、對帳統計含孤兒、重切段落後孤兒增加、
+刪文件 CASCADE 不減計數、不存在文件回 `NotFound`）與 `assert_chunk_entity_concurrent`
+（多 task 對不同文件同時 +1／同時清、同一份文件並發重送與並發首寫都只 +1 一次）。
+postgres 在 `TestDatabase` 裡跑（`postgres_chunk_entity_store_contract`、
+`postgres_chunk_entity_concurrent_writers_keep_counts_exact`，後者 4 個 writer × 5 輪，
+4 是因為 `TestDatabase` 池子只有 5 條），sqlite 用一次性檔（`sqlite_chunk_entity_store_contract`，兩支都跑）。
 
 ## `ProjectionStore`（V0.2 Phase 0f）
 

@@ -36,6 +36,7 @@ members = [
     "crates/content-clean",
     "crates/chunk-worker",
     "crates/chunk-embedder",
+    "crates/cooccurrence",
     "crates/stix-worker",
     "crates/osint-cli",
     "crates/worker-skeleton",
