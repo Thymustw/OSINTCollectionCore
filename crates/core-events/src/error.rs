@@ -23,4 +23,9 @@ pub enum EventError {
     Configuration { message: String },
     #[error("提交 consumer offset 失敗：{message}。請確認 Redpanda 在跑，或稍後重試")]
     Commit { message: String },
+    /// 查 consumer lag（metadata／committed offset／watermark）失敗。與 [`Self::Commit`] 分開：
+    /// 舊版借用 `Commit`，`/ops/queues` 在 broker 掛掉時顯示「提交 consumer offset 失敗」，
+    /// 但那條路徑根本不提交任何東西，會把人帶去查錯的方向。
+    #[error("查詢 consumer lag 失敗：{message}。請確認 Redpanda 在跑，或稍後重試")]
+    LagProbe { message: String },
 }

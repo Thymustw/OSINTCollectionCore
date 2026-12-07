@@ -120,7 +120,9 @@ impl GroupLagProbe {
         }
     }
 
-    fn group_lag_blocking(&self, group: &str, logical: &str) -> Result<GroupLag, EventError> {
+    /// [`Self::group_lag`] 的純同步版本，給已經在 `spawn_blocking` 裡的呼叫端用
+    /// （例如平行查多個 group 的 `/ops/queues`）。**不要在 async 上下文直接呼叫**——會卡住 executor。
+    pub fn group_lag_blocking(&self, group: &str, logical: &str) -> Result<GroupLag, EventError> {
         if group.trim().is_empty() {
             return Err(EventError::Configuration {
                 message: "consumer group 不可為空".into(),
@@ -141,7 +143,7 @@ impl GroupLagProbe {
 
         let metadata = consumer
             .fetch_metadata(Some(topic), self.timeout)
-            .map_err(|err| EventError::Commit {
+            .map_err(|err| EventError::LagProbe {
                 message: format!("查詢 {topic} 的 metadata 失敗：{err}"),
             })?;
         let Some(meta_topic) = metadata.topics().iter().find(|t| t.name() == topic) else {
@@ -155,7 +157,7 @@ impl GroupLagProbe {
             ) {
                 return Ok(GroupLag::absent(group, logical));
             }
-            return Err(EventError::Commit {
+            return Err(EventError::LagProbe {
                 message: format!("{topic} 的 metadata 回報錯誤碼 {code:?}"),
             });
         }
@@ -167,13 +169,13 @@ impl GroupLagProbe {
         for partition in meta_topic.partitions() {
             wanted
                 .add_partition_offset(topic, partition.id(), Offset::Invalid)
-                .map_err(|err| EventError::Commit {
+                .map_err(|err| EventError::LagProbe {
                     message: format!("組 {topic}[{}] 的查詢清單失敗：{err}", partition.id()),
                 })?;
         }
         let committed = consumer
             .committed_offsets(wanted, self.timeout)
-            .map_err(|err| EventError::Commit {
+            .map_err(|err| EventError::LagProbe {
                 message: format!(
                     "查詢 group={group} 在 {topic} 的 committed offset 失敗：{err}。\
                      請確認 Redpanda 在跑，以及 [broker].brokers 設定正確"
@@ -187,7 +189,7 @@ impl GroupLagProbe {
             let (low, high) =
                 consumer
                     .fetch_watermarks(topic, id, self.timeout)
-                    .map_err(|err| EventError::Commit {
+                    .map_err(|err| EventError::LagProbe {
                         message: format!("查詢 {topic}[{id}] 的 watermark 失敗：{err}"),
                     })?;
             let committed_offset =

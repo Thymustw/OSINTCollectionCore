@@ -686,8 +686,15 @@ SPEC §31 的 "queue summary"。viewer 以上。
 
 列出的 group（`queue_bindings`，`crates/core-api/src/main.rs`）：normalizer（`raw.collected`）、
 deduplicator（`object.normalized`）、entity-worker（`dedup.completed`）、indexer（`entity.extracted`）、
-chunk-worker（`osint-chunk-worker`，`dedup.completed`）、chunk-embedder（`osint-chunk-embedder`，`document.chunked`）。
-group 名稱讀各服務的 `consumer_group` 設定，topic 寫死。
+chunk-worker（`osint-chunk-worker`，`dedup.completed`）、chunk-embedder（`osint-chunk-embedder`，`document.chunked`）、
+embedding-worker（`entity.extracted`）、graph-worker（`relationship.changed` 與 `job.dispatched` 各一筆，同一個 group）、
+stix-worker（`job.dispatched`）、discovery-worker（`job.dispatched`），共 11 筆（2026-12-07 補上後四個 worker）。
+group 名稱讀各服務的 `consumer_group` 設定，topic 寫死。`job.dispatched` 的三筆是三個不同 group，lag 互不相干。
+
+- **11 筆平行查**（每筆一個 `spawn_blocking`）。2026-12-07 實測：正常 0.25 秒；Redpanda 停掉時 3.1 秒回 200、
+  11 筆都帶 `error`、`complete: false`。逐筆查的話是 11 × 3 秒 ≈ 33 秒（推算），會超過 router 的 30 秒逾時。
+- 查 lag 失敗的錯誤是 `EventError::LagProbe`（「查詢 consumer lag 失敗」）。舊版借用 `Commit`，
+  顯示「提交 consumer offset 失敗」，但這條路徑不提交任何東西。
 
 - **單一 group 查不到不會讓整個端點失敗**：其他 group 照常回，失敗的那個帶
   `error` 且 `lag: null`。一個 group 的問題不該讓運維連別的 group 都看不到。

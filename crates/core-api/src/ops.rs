@@ -771,8 +771,12 @@ pub struct QueueSummary {
 
 /// `GET /api/v1/ops/queues`。viewer 以上。
 ///
-/// 單一 group 查詢失敗**不會**讓整個端點失敗：其他三個仍然回得出來，
+/// 單一 group 查詢失敗**不會**讓整個端點失敗：其他的仍然回得出來，
 /// 失敗的那個帶 `error`。一個 group 的問題不該讓運維連別的 group 都看不到。
+///
+/// **平行查**（每筆一個 `spawn_blocking`，筆數是固定的綁定清單、不受外部輸入影響）。
+/// 舊版逐筆查：broker 掛掉時每筆等滿 `LAG_PROBE_TIMEOUT`（3 秒），綁定 11 筆就是 33 秒，
+/// 超過 router 的 30 秒請求逾時——運維看到 408 而不是「Redpanda 連不上」。
 pub async fn queues(
     State(state): State<AppState>,
     principal: Principal,
@@ -787,11 +791,25 @@ pub async fn queues(
         )
     })?;
 
+    let lookups: Vec<_> = inspector
+        .bindings
+        .iter()
+        .map(|binding| {
+            let probe = inspector.probe.clone();
+            let (group, topic) = (binding.group.clone(), binding.topic);
+            tokio::task::spawn_blocking(move || probe.group_lag_blocking(&group, topic))
+        })
+        .collect();
     let mut queues = Vec::with_capacity(inspector.bindings.len());
     let mut total_lag = 0_u64;
     let mut complete = true;
-    for binding in &inspector.bindings {
-        match inspector.probe.group_lag(&binding.group, binding.topic) {
+    for (binding, lookup) in inspector.bindings.iter().zip(lookups) {
+        let result = lookup.await.unwrap_or_else(|err| {
+            Err(core_events::EventError::Configuration {
+                message: format!("lag 查詢任務異常結束：{err}"),
+            })
+        });
+        match result {
             Ok(lag) => {
                 total_lag = total_lag.saturating_add(lag.total_lag);
                 queues.push(QueueEntry {

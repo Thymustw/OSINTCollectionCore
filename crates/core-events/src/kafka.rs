@@ -282,10 +282,13 @@ impl EventConsumer {
     }
 
     fn consumer_lag_blocking(&self, timeout: Duration) -> Result<u64, EventError> {
-        let assignment = self.inner.assignment().map_err(|err| EventError::Commit {
-            message: format!("查詢 partition 指派失敗：{err}"),
-        })?;
-        let positions = self.inner.position().map_err(|err| EventError::Commit {
+        let assignment = self
+            .inner
+            .assignment()
+            .map_err(|err| EventError::LagProbe {
+                message: format!("查詢 partition 指派失敗：{err}"),
+            })?;
+        let positions = self.inner.position().map_err(|err| EventError::LagProbe {
             message: format!("查詢 consumer 位置失敗：{err}"),
         })?;
         let mut lag = 0_u64;
@@ -293,7 +296,7 @@ impl EventConsumer {
             let (_, high) = self
                 .inner
                 .fetch_watermarks(element.topic(), element.partition(), timeout)
-                .map_err(|err| EventError::Commit {
+                .map_err(|err| EventError::LagProbe {
                     message: format!(
                         "查詢 {}[{}] 的 watermark 失敗：{err}",
                         element.topic(),

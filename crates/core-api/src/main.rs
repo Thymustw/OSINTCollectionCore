@@ -29,7 +29,7 @@ use tokio::net::TcpListener;
 
 /// 查一個 consumer group lag 的逾時。
 ///
-/// 短是刻意的：`/ops/queues` 要查四個 group，每個都可能要打好幾次 broker。
+/// 短是刻意的：`/ops/queues` 要查 11 筆 (group, topic)（平行查，見 `ops::queues`），每筆都可能要打好幾次 broker。
 /// 逾時設長的話 Redpanda 掛掉時運維看到的會是「這個頁面沒反應」
 /// 而不是「Redpanda 連不上」，而且會撞到 router 的 30 秒請求逾時（回 408）。
 const LAG_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -557,6 +557,35 @@ fn queue_bindings(cfg: &AppConfig) -> Vec<QueueBinding> {
             service: "chunk-embedder",
             group: cfg.chunk_embedder.consumer_group.clone(),
             topic: core_events::EventTopic::DocumentChunked.as_str(),
+        },
+        QueueBinding {
+            service: "embedding-worker",
+            group: cfg.embedding_worker.consumer_group.clone(),
+            topic: core_events::EventTopic::EntityExtracted.as_str(),
+        },
+        // graph-worker 同一個 group 訂兩個 topic（`crates/graph-worker/src/main.rs`），
+        // lag 是按 (group, topic) 算的，所以拆兩筆。
+        QueueBinding {
+            service: "graph-worker",
+            group: cfg.graph_worker.consumer_group.clone(),
+            topic: core_events::EventTopic::RelationshipChanged.as_str(),
+        },
+        QueueBinding {
+            service: "graph-worker",
+            group: cfg.graph_worker.consumer_group.clone(),
+            topic: core_events::EventTopic::JobDispatched.as_str(),
+        },
+        // job.dispatched 由三個 worker 各用自己的 group 訂（各自只認自己的 job type），
+        // 所以三筆 lag 互不相干：graph-worker 的 lag 不代表 stix 的工作沒被處理。
+        QueueBinding {
+            service: "stix-worker",
+            group: cfg.stix_worker.consumer_group.clone(),
+            topic: core_events::EventTopic::JobDispatched.as_str(),
+        },
+        QueueBinding {
+            service: "discovery-worker",
+            group: cfg.discovery_worker.consumer_group.clone(),
+            topic: core_events::EventTopic::JobDispatched.as_str(),
         },
     ]
 }
