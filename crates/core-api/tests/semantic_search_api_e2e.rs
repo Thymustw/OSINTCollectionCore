@@ -87,9 +87,9 @@ fn build_api(stack: &Stack, index: &str) -> TestApi {
         graph_resolver: None,
         graph: None,
         graph_projection: None,
-        chunks: None,
+        chunks: None.into(),
         import: None,
-        search: None,
+        search: None.into(),
         hybrid_weights: core_config::HybridSearchSection::default(),
         chunk_search: None,
         semantic_search: Some(Arc::new(SemanticSearchState {
@@ -98,7 +98,8 @@ fn build_api(stack: &Stack, index: &str) -> TestApi {
                 .with_refresh_on_write(true),
             embeddings: stack.embeddings.clone(),
             index: index.to_string(),
-        })),
+        }))
+        .into(),
         ready: ready_always(),
         backends: core_api::ReadyProbe::new(Vec::new()),
         queues: None,

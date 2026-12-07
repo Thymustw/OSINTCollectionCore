@@ -121,14 +121,15 @@ fn build_api(stack: &Stack, index: &str, role: Role) -> TestApi {
         graph_resolver: None,
         graph: None,
         graph_projection: None,
-        chunks: None,
+        chunks: None.into(),
         import: None,
         search: Some(Arc::new(SearchState {
             store: stack.os.clone(),
             index: index.to_string(),
             lexical_variants: true,
-        })),
-        semantic_search: None,
+        }))
+        .into(),
+        semantic_search: None.into(),
         hybrid_weights: core_config::HybridSearchSection::default(),
         chunk_search: None,
         ready: ready_always(),

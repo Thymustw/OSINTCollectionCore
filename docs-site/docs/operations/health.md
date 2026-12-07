@@ -63,6 +63,7 @@ curl -s http://127.0.0.1:18080/api/v1/ops/health \
     {"name":"object_store","healthy":true,"message":"bucket 存在"},
     {"name":"neo4j_bolt","healthy":true,"message":"RETURN 1 成功"},
     {"name":"opensearch","healthy":true,"message":"cluster status=green"},
+    {"name":"opensearch_ml","healthy":true,"message":"cluster status=green"},
     {"name":"redis","healthy":true,"message":"PING PONG"},
     {"name":"redpanda","healthy":true,"message":"metadata 可取得：1 個 broker、128 個 topic"},
     {"name":"neo4j","healthy":true,"message":"HTTP 200 OK"}
@@ -71,6 +72,19 @@ curl -s http://127.0.0.1:18080/api/v1/ops/health \
   "not_configured": []
 }
 ```
+
+### 主機重開機後，搜尋暫時回 503
+
+OpenSearch 冷開機約需 3 分鐘，比 `osint-api` 慢。這段期間：
+
+- `opensearch`／`opensearch_ml` 兩項是 `healthy: false`，訊息為「尚未接上（osint-api 背景重試中…）」，整體回 503；
+- 全文、語意、混合搜尋回 503，其他 API 照常。
+
+`osint-api` 會在背景持續重試，OpenSearch 就緒後**自動接上，不需要重啟**。超過 10 分鐘仍是這個狀態，
+請看 `osint-api` 的 log 有沒有「背景重試仍連不上」。
+
+!!! note "`opensearch_ml` 只看叢集狀態"
+    接上的那一刻會確認向量模型已部署；之後若模型被取消部署，這一項仍可能是綠的，只有語意搜尋本身回錯。
 
 ---
 

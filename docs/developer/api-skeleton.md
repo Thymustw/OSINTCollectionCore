@@ -518,8 +518,12 @@ curl -s "http://127.0.0.1:18080/api/v1/entities/$ENTITY_ID/timeline?limit=20" \
 
 ## Operations Center（`/api/v1/ops/*`，SPEC §31／SPEC_V0.2 §27）
 
-`GET /ops/health` 聚合七個後端名稱：`postgres`／`object_store`／`redis`／
-`opensearch`／`redpanda`／`neo4j`／`neo4j_bolt`。
+`GET /ops/health` 聚合八個後端名稱：`postgres`／`object_store`／`redis`／
+`opensearch`／`opensearch_ml`／`redpanda`／`neo4j`／`neo4j_bolt`。
+
+`opensearch`（全文）與 `opensearch_ml`（語意）是 `LateCheck`：對應的 `AppState` 欄位是 `Late<T>`，
+啟動沒接上時由背景任務重試、接上後掛進去（KNOWN_GAPS §29）。接上前回 down、**不列進 `not_configured`**
+（設定了只是還連不上，跟「沒設定」的下一步不同）。`opensearch_ml` 探活只看叢集狀態，不驗模型 DEPLOYED。
 
 `neo4j` 是 V0.2 phase 0b 加的 HTTP 探活，設定鍵是 `[storage.graph].http_url`。
 它**只打 HTTP `GET /`（7474）**，沒有建立 Bolt 連線，因此
@@ -539,7 +543,7 @@ curl -s "http://127.0.0.1:18080/api/v1/entities/$ENTITY_ID/timeline?limit=20" \
   "checks": [{"name": "postgres", "healthy": true, "message": "SELECT 1 成功"},
              {"name": "redis", "healthy": false, "message": "連線被拒…"}],
   "unhealthy": ["redis"],
-  "not_configured": ["opensearch"]
+  "not_configured": ["neo4j", "neo4j_bolt"]
 }
 ```
 
@@ -1000,8 +1004,10 @@ Phase 6b 另外加了三個欄位：
 `search` 與 `semantic_search` 刻意分開：後者多需要已部署的 MiniLM／e5 模型，
 掛掉不該讓 BM25 全文搜尋也回 503。`semantic_search` 的型別是
 `SemanticSearchState`（`OpenSearchStore` + `MlCommonsEmbeddingProvider` +
-Document index 名），由 `osint-api` 的 `connect_semantic_search` 組裝；
-連不上時欄位是 `None`，`POST /api/v1/search/semantic`、
+Document index 名），由 `osint-api` 的 `connect_semantic_search` 組裝。
+`search`／`semantic_search`／`chunks` 的型別是 `Late<T>`（不是 `Option`）：啟動沒連上時是空的、
+由背景任務重試後掛上，handler 用 `.get()` 讀；測試用 `None.into()`／`Some(x).into()` 建。
+空的時候 `POST /api/v1/search/semantic`、
 `GET /api/v1/objects/{id}/similar` 與 `POST /api/v1/search/hybrid` 回 503。
 `hybrid_weights` 永遠有值（`HybridSearchSection::default()`），不是 `Option`。
 

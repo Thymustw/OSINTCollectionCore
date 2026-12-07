@@ -105,14 +105,14 @@ pub struct SemanticSearchResponse {
 pub(crate) fn semantic_or_unavailable(
     state: &AppState,
 ) -> Result<&crate::state::SharedSemanticSearchState, ApiError> {
-    state.semantic_search.as_ref().ok_or_else(|| {
+    state.semantic_search.get().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
             "語意搜尋未接上 OpenSearch ml-commons。請確認 [storage.search].url \
              （本機 dev 是 http://127.0.0.1:19200）可連、兩個模型已 DEPLOYED \
-             （`bash scripts/opensearch-ml-setup.sh` 與 `scripts/opensearch-ml-setup-e5.sh`），\
-             然後重啟 osint-api。全文搜尋 POST /api/v1/search 不受影響",
+             （`bash scripts/opensearch-ml-setup.sh` 與 `scripts/opensearch-ml-setup-e5.sh`）。\
+             osint-api 會在背景重試，模型就緒後自動接上，不必重啟。全文搜尋 POST /api/v1/search 不受影響",
         )
     })
 }

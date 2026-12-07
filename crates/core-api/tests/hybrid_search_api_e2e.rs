@@ -103,18 +103,20 @@ fn build_api_with_store(
         graph_resolver: None,
         graph: None,
         graph_projection: None,
-        chunks: None,
+        chunks: None.into(),
         import: None,
         search: Some(Arc::new(SearchState {
             store: search_store,
             index: index.to_string(),
             lexical_variants: true,
-        })),
+        }))
+        .into(),
         semantic_search: Some(Arc::new(SemanticSearchState {
             store: semantic_store,
             embeddings: stack.embeddings.clone(),
             index: index.to_string(),
-        })),
+        }))
+        .into(),
         hybrid_weights: core_config::HybridSearchSection::default(),
         chunk_search: None,
         ready: ready_always(),

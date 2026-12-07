@@ -258,18 +258,18 @@ pub(crate) fn hybrid_unavailable_message(
             "hybrid search 需要全文搜尋與語意搜尋都接上，目前兩個都沒接。\
              請設定 [storage.search].url（本機 dev 是 http://127.0.0.1:19200）、\
              確認兩個 ml-commons 模型已 DEPLOYED（`bash scripts/opensearch-ml-setup.sh` 與 \
-             `scripts/opensearch-ml-setup-e5.sh`），然後重啟 osint-api",
+             `scripts/opensearch-ml-setup-e5.sh`）。osint-api 會在背景重試，就緒後自動接上",
         ),
         (false, true) => Some(
             "hybrid search 的 BM25 訊號未接上 OpenSearch（`search` 是 None）。\
-             請設定 [storage.search].url（本機 dev 是 http://127.0.0.1:19200）並重啟 osint-api；\
-             確認 `make compose-ps` 裡 osint-core-opensearch-1 是 healthy。\
+             osint-api 會在背景重試（OpenSearch 冷開機約需 3 分鐘）；持續 503 請確認 \
+             [storage.search].url（本機 dev 是 http://127.0.0.1:19200），以及 `make compose-ps` 裡 osint-core-opensearch-1 是 healthy。\
              語意搜尋本身不受影響（POST /api/v1/search/semantic 仍可用）",
         ),
         (true, false) => Some(
             "hybrid search 的向量訊號未接上 OpenSearch ml-commons（`semantic_search` 是 None）。\
              請確認兩個模型已 DEPLOYED（`bash scripts/opensearch-ml-setup.sh` 與 \
-             `scripts/opensearch-ml-setup-e5.sh`），然後重啟 osint-api。\
+             `scripts/opensearch-ml-setup-e5.sh`），osint-api 會在背景重試、就緒後自動接上。\
              全文搜尋本身不受影響（POST /api/v1/search 仍可用）",
         ),
     }
@@ -284,7 +284,7 @@ fn hybrid_or_unavailable(
     ),
     ApiError,
 > {
-    match (&state.search, &state.semantic_search) {
+    match (state.search.get(), state.semantic_search.get()) {
         (Some(search), Some(semantic)) => Ok((search, semantic)),
         (search, semantic) => {
             let message = hybrid_unavailable_message(search.is_some(), semantic.is_some())

@@ -227,20 +227,22 @@ fn build_api(stack: &Stack, idx: &Indices, inference: &str, enabled: bool) -> (R
         graph_resolver: None,
         graph: None,
         graph_projection: None,
-        chunks: None,
+        chunks: None.into(),
         import: None,
         search: Some(Arc::new(SearchState {
             store: os(),
             index: idx.docs.clone(),
             lexical_variants: true,
-        })),
+        }))
+        .into(),
         hybrid_weights: core_config::HybridSearchSection::default(),
         chunk_search: Some(Arc::new(ChunkSearchState::new(&cfg).expect("chunk state"))),
         semantic_search: Some(Arc::new(SemanticSearchState {
             store: os(),
             embeddings: stack.embeddings.clone(),
             index: idx.docs.clone(),
-        })),
+        }))
+        .into(),
         ready: ready_always(),
         backends: core_api::ReadyProbe::new(Vec::new()),
         queues: None,

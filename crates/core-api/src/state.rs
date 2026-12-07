@@ -50,6 +50,65 @@ pub struct AutoApprovalState {
 }
 
 pub type SharedAutoApprovalState = Arc<AutoApprovalState>;
+
+/// 啟動後才可能接上的後端（KNOWN_GAPS §29）。
+///
+/// OpenSearch 冷開機要 2～3 分鐘（2026-12-02 實測：容器起來後 2 分 19 秒 HTTP 才通、
+/// ml 模型 3 分鐘才 DEPLOYED），比 osint-api 起來慢得多。舊版只在啟動時連一次，
+/// 失敗就把欄位設成 `None`、永不重試，搜尋 503 了五天而 `/ops/health` 看不出來。
+///
+/// 現在 `main.rs` 在背景重試，連上後 [`Late::set`] 一次；handler 每次請求用
+/// [`Late::get`] 讀。只能從「沒有」變成「有」，不會反過來——連上之後的斷線由
+/// 各自的請求錯誤與 `/ops/health` 探活處理，不是把 slot 清掉。
+///
+/// 測試直接用 `None.into()`／`Some(x).into()` 建，與舊的 `Option<Arc<T>>` 寫法對應。
+pub struct Late<T>(Arc<std::sync::OnceLock<Arc<T>>>);
+
+impl<T> Late<T> {
+    /// 還沒接上的空 slot。
+    #[must_use]
+    pub fn empty() -> Self {
+        Self(Arc::new(std::sync::OnceLock::new()))
+    }
+
+    /// 目前有沒有接上。
+    #[must_use]
+    pub fn get(&self) -> Option<&Arc<T>> {
+        self.0.get()
+    }
+
+    /// 掛上。已經有值時回 `false` 且不覆寫（只會連上一次）。
+    pub fn set(&self, value: Arc<T>) -> bool {
+        self.0.set(value).is_ok()
+    }
+
+    #[must_use]
+    pub fn is_some(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
+impl<T> Clone for Late<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Default for Late<T> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T> From<Option<Arc<T>>> for Late<T> {
+    fn from(value: Option<Arc<T>>) -> Self {
+        let late = Self::empty();
+        if let Some(v) = value {
+            late.set(v);
+        }
+        late
+    }
+}
 pub type SharedSearchState = Arc<SearchState>;
 pub type SharedSemanticSearchState = Arc<SemanticSearchState>;
 
@@ -98,8 +157,6 @@ pub struct ChunkOpsState {
     pub search: OpenSearchStore,
     pub index: String,
 }
-
-pub type SharedChunkOps = Arc<ChunkOpsState>;
 
 pub type SharedStore = Arc<dyn CanonicalWriteStore + Send + Sync>;
 
@@ -196,15 +253,16 @@ pub struct AppState {
     /// **只有** `GET /api/v1/ops/graph` 回 503。
     /// 與 [`AppState::graph`] 分開：讀圖與讀投影狀態是兩件不同的事。
     pub graph_projection: Option<SharedGraphProjection>,
-    /// 段落／段落向量對帳。`None` 代表 Postgres 或 OpenSearch 沒接上，
-    /// **只有** `GET /api/v1/ops/chunks` 回 503。
-    pub chunks: Option<SharedChunkOps>,
+    /// 段落／段落向量對帳。空代表 Postgres 或 OpenSearch 還沒接上，
+    /// **只有** `GET /api/v1/ops/chunks` 回 503。與 [`AppState::search`] 同時接上。
+    pub chunks: Late<ChunkOpsState>,
     pub import: Option<Arc<ImportState>>,
-    pub search: Option<SharedSearchState>,
-    /// 語意搜尋。`None` 代表沒接上 OpenSearch 或 ml-commons 模型未部署，
+    /// 全文搜尋。空代表 OpenSearch 還沒接上（背景重試中，見 [`Late`]）。
+    pub search: Late<SearchState>,
+    /// 語意搜尋。空代表還沒接上 OpenSearch 或 ml-commons 模型未部署，
     /// `POST /api/v1/search/semantic` 與 `GET /objects/{id}/similar` 回 503；
     /// 全文搜尋不受影響。hybrid 另外還要 [`AppState::search`]。
-    pub semantic_search: Option<SharedSemanticSearchState>,
+    pub semantic_search: Late<SemanticSearchState>,
     /// 段落向量檢索（M3-1）。`None` 代表沒有段落路：semantic／hybrid 照舊走文件向量；
     /// 請求明確要 `retrieval: "chunk"` 時降級並回 `chunk_search_not_configured`。
     pub chunk_search: Option<Arc<crate::chunk_search::ChunkSearchState>>,

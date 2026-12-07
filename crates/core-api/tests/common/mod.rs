@@ -90,12 +90,12 @@ pub fn test_app_with_backends(
         graph_resolver: None,
         graph: None,
         graph_projection: None,
-        chunks: None,
+        chunks: None.into(),
         import: None,
         // 不接 OpenSearch／ml-commons：`POST /api/v1/search` 與
         // `POST /api/v1/search/semantic` 回 503。
-        search: None,
-        semantic_search: None,
+        search: None.into(),
+        semantic_search: None.into(),
         hybrid_weights: core_config::HybridSearchSection::default(),
         chunk_search: None,
         ready: ready_always(),

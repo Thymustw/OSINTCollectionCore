@@ -82,13 +82,13 @@ const MAX_ENTITIES_PER_HIT: usize = 20;
 const FALLBACK_SNIPPET_CHARS: usize = 200;
 
 fn search_or_unavailable(state: &AppState) -> Result<&crate::state::SharedSearchState, ApiError> {
-    state.search.as_ref().ok_or_else(|| {
+    state.search.get().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
-            "搜尋未接上 OpenSearch。請設定 [storage.search].url（本機 dev 是 \
-             http://127.0.0.1:19200）並重啟 osint-api；確認 `make compose-ps` 裡 \
-             osint-core-opensearch-1 是 healthy",
+            "搜尋未接上 OpenSearch（osint-api 會在背景重試，OpenSearch 冷開機約需 3 分鐘）。\
+             持續 503 請確認 [storage.search].url（本機 dev 是 http://127.0.0.1:19200）、\
+             `make compose-ps` 裡 osint-core-opensearch-1 是 healthy，並看 GET /api/v1/ops/health",
         )
     })
 }

@@ -43,8 +43,8 @@ pub use middleware::{AUDIT_AUTH_FAILED, AUDIT_AUTHZ_DENIED};
 pub use ops::{
     AUDIT_CONNECTOR_BACKOFF_RESET, AUDIT_FAILED_EVENT_REPLAY, AUDIT_JOBS_PURGE, BackendCheck,
     BrokerCheck, CandidateBacklogSummary, ConnectorHealth, ConnectorsView, DiscoveryOpsView,
-    DlqView, GraphCheck, GraphProjectionView, OpsHealth, ProcessMetrics, QueueBinding, QueueEntry,
-    QueueInspector, QueueSummary,
+    DlqView, GraphCheck, GraphProjectionView, LateCheck, OpsHealth, ProcessMetrics, QueueBinding,
+    QueueEntry, QueueInspector, QueueSummary,
 };
 pub use outbox::{
     METRIC_OUTBOX_OLDEST_AGE, METRIC_OUTBOX_PENDING, METRIC_OUTBOX_PUBLISH_FAILURES,
@@ -74,7 +74,7 @@ pub use search_hybrid::{
 };
 pub use semantic_search::{SemanticSearchHit, SemanticSearchRequest, SemanticSearchResponse};
 pub use state::{
-    AppState, AuthState, AutoApprovalState, ChunkOpsState, GraphProjectionState, ImportState,
+    AppState, AuthState, AutoApprovalState, ChunkOpsState, GraphProjectionState, ImportState, Late,
     SearchState, SemanticSearchState, SharedAutoApprovalState, SharedGraphProjection,
     SharedGraphStore, SharedObjects, SharedStore, SharedTokenStore,
 };

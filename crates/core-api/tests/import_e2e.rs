@@ -144,15 +144,15 @@ fn build_api(stack: &Stack, producer: Arc<EventProducer>, import_config: ImportS
         graph_resolver: None,
         graph: None,
         graph_projection: None,
-        chunks: None,
+        chunks: None.into(),
         import: Some(Arc::new(ImportState {
             store: Arc::new(stack.pg.clone()),
             sink: Arc::new(sink),
             producer: Some(producer),
         })),
         // 這個 e2e 只驗匯入路徑，不接搜尋投影。
-        search: None,
-        semantic_search: None,
+        search: None.into(),
+        semantic_search: None.into(),
         hybrid_weights: core_config::HybridSearchSection::default(),
         chunk_search: None,
         ready: ready_always(),

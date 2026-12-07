@@ -185,47 +185,87 @@ async fn run() -> Result<(), String> {
         }
     };
 
-    // 搜尋接不上時只有 POST /api/v1/search 回 503，其他路由照常——
-    // 沒有理由讓 Job 查詢陪著搜尋投影一起掛掉。
-    let search = match connect_search(&cfg).await {
-        Ok(state) => {
-            health_checks.push(Arc::new(BackendCheck::new(
-                "opensearch",
-                Arc::new(state.store.clone()),
-            )));
-            Some(Arc::new(state))
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "OpenSearch 未連上；POST /api/v1/search 會回 503");
-            missing.push("opensearch");
-            None
+    // 搜尋接不上時只有搜尋類路由回 503，其他路由照常——沒有理由讓 Job 查詢陪著
+    // 搜尋投影一起掛掉。但也**不能只連一次**（KNOWN_GAPS §29）：OpenSearch 冷開機
+    // 要 2～3 分鐘，主機重開機時 osint-api 一定比它早起來。所以這裡先試一次，
+    // 沒接上就交給背景任務重試，接上後掛進 slot，handler 下一個請求就看得到。
+    //
+    // 語意搜尋跟全文搜尋分開：ml-commons 模型比 HTTP 晚約 40 秒就緒，各自重試、
+    // 各自掛上；模型沒部署時只有 semantic／similar／hybrid 回 503，不連帶 BM25。
+    // 段落對帳（`chunks`）重用全文搜尋那條 OpenSearch 連線（同一叢集，已驗過身分）。
+    let search: core_api::Late<core_api::SearchState> = core_api::Late::empty();
+    let chunks: core_api::Late<core_api::ChunkOpsState> = core_api::Late::empty();
+    let semantic_search: core_api::Late<SemanticSearchState> = core_api::Late::empty();
+    health_checks.push(Arc::new(core_api::LateCheck::new(
+        "opensearch",
+        search.clone(),
+        |s: &core_api::SearchState| Arc::new(s.store.clone()),
+    )));
+    health_checks.push(Arc::new(core_api::LateCheck::new(
+        "opensearch_ml",
+        semantic_search.clone(),
+        |s: &SemanticSearchState| Arc::new(s.store.clone()),
+    )));
+    let chunk_store = Arc::new(store.clone()) as Arc<dyn storage_core::ChunkStore + Send + Sync>;
+    let attach_search = {
+        let (search, chunks, index) = (
+            search.clone(),
+            chunks.clone(),
+            cfg.chunk_embedder.index.clone(),
+        );
+        move |state: core_api::SearchState| {
+            chunks.set(Arc::new(core_api::ChunkOpsState {
+                store: chunk_store.clone(),
+                search: state.store.clone(),
+                index: index.clone(),
+            }));
+            search.set(Arc::new(state));
         }
     };
-
-    // 語意搜尋跟全文搜尋分開組裝：ml-commons 模型沒部署時，只有
-    // POST /api/v1/search/semantic 回 503，不要連帶讓 BM25 搜尋掛掉。
-    // 連線失敗不推進 `missing`：`/ops/health` 的後端名單沒有獨立的
-    // ml-commons 項目，OpenSearch 本身的健康已經由上面的 `opensearch` 檢查覆蓋。
-    // 段落對帳重用全文搜尋那條 OpenSearch 連線（同一叢集，已驗過身分），不再連一次。
-    let chunks = search.as_ref().map(|s| {
-        Arc::new(core_api::ChunkOpsState {
-            store: Arc::new(store.clone()) as Arc<dyn storage_core::ChunkStore + Send + Sync>,
-            search: s.store.clone(),
-            index: cfg.chunk_embedder.index.clone(),
-        })
-    });
-
-    let semantic_search = match connect_semantic_search(&cfg).await {
-        Ok(state) => Some(Arc::new(state)),
+    let attach_semantic = {
+        let semantic_search = semantic_search.clone();
+        move |state: SemanticSearchState| {
+            semantic_search.set(Arc::new(state));
+        }
+    };
+    match connect_search(&cfg).await {
+        Ok(state) => attach_search(state),
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                "語意搜尋未接上（OpenSearch 或 ml-commons）；POST /api/v1/search/semantic、\
-                 GET /api/v1/objects/{{id}}/similar 與 POST /api/v1/search/hybrid 會回 503"
+                "OpenSearch 未連上，背景重試中；接上前 POST /api/v1/search 與 /ops/chunks 回 503"
             );
-            None
+            let cfg = cfg.clone();
+            tokio::spawn(retry_until_connected(
+                "opensearch",
+                move || {
+                    let cfg = cfg.clone();
+                    async move { connect_search(&cfg).await }
+                },
+                attach_search,
+            ));
         }
-    };
+    }
+    match connect_semantic_search(&cfg).await {
+        Ok(state) => attach_semantic(state),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "語意搜尋未接上（OpenSearch 或 ml-commons），背景重試中；接上前 \
+                 POST /api/v1/search/semantic、GET /api/v1/objects/{{id}}/similar 與 \
+                 POST /api/v1/search/hybrid 回 503"
+            );
+            let cfg = cfg.clone();
+            tokio::spawn(retry_until_connected(
+                "opensearch_ml",
+                move || {
+                    let cfg = cfg.clone();
+                    async move { connect_semantic_search(&cfg).await }
+                },
+                attach_semantic,
+            ));
+        }
+    }
 
     // Redis 在 V0.1 沒有 API 路由用到它（它是 collector／worker 的節流與去重快取），
     // 但運維要看得到它活著——pipeline 會因為它掛掉而變慢卻不報錯。
@@ -288,19 +328,17 @@ async fn run() -> Result<(), String> {
     warn_unimplemented_hybrid_weights(&cfg.search_hybrid);
 
     // 段落檢索（M3-1）。這裡只建 HTTP client，不連 osint-inference：推論服務不在時
-    // 每次查詢降級回文件向量，不該讓 API 起不來。段落路需要語意搜尋那條 OpenSearch 連線。
-    let chunk_search = if semantic_search.is_none() {
-        None
-    } else {
-        match core_api::ChunkSearchState::new(&cfg.search_chunks) {
-            Ok(state) => Some(Arc::new(state)),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "段落檢索的推論 client 建立失敗；semantic／hybrid 會一律走文件向量"
-                );
-                None
-            }
+    // 每次查詢降級回文件向量，不該讓 API 起不來。段落路需要語意搜尋那條 OpenSearch 連線，
+    // 但不必在這裡看它：段落路只在 semantic／hybrid handler 裡用，那時語意搜尋一定已經接上
+    // （沒接上 handler 先回 503）。所以無條件建，語意搜尋晚接上時段落路也跟著能用。
+    let chunk_search = match core_api::ChunkSearchState::new(&cfg.search_chunks) {
+        Ok(state) => Some(Arc::new(state)),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "段落檢索的推論 client 建立失敗；semantic／hybrid 會一律走文件向量"
+            );
+            None
         }
     };
 
@@ -666,6 +704,53 @@ async fn connect_postgres_with_retry(cfg: &AppConfig) -> Result<PostgresCanonica
          沒有資料庫就沒有稽核與 token 持久化，不以降級模式對外服務。最後錯誤：{last_err}",
         DELAYS_SECS.len() + 1
     ))
+}
+
+/// 可選後端的背景重試：連上就呼叫 `attach` 掛上並結束；一直連不上就一直試（間隔有上限）。
+///
+/// 跟 [`connect_postgres_with_retry`] 不同，這裡**不放棄也不讓行程結束**：
+/// 搜尋是可選後端，沒接上時其他路由照常服務，所以放棄等於回到 §29 的「永遠 503」。
+/// 間隔 2→4→…→60 秒封頂；只有一個任務、每次一條連線，不會放大對 OpenSearch 的壓力。
+/// 每 10 次記一次 warn，避免 log 洗版又不至於安靜到沒人發現。
+async fn retry_until_connected<T, F, Fut>(
+    name: &'static str,
+    mut connect: F,
+    attach: impl FnOnce(T),
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut delay = Duration::from_secs(2);
+    let started = std::time::Instant::now();
+    for attempt in 1u32.. {
+        tokio::time::sleep(delay).await;
+        match connect().await {
+            Ok(value) => {
+                tracing::info!(
+                    backend = name,
+                    attempt,
+                    waited_secs = started.elapsed().as_secs(),
+                    "背景重試後接上"
+                );
+                attach(value);
+                return;
+            }
+            Err(err) => {
+                if attempt % 10 == 0 {
+                    tracing::warn!(
+                        backend = name,
+                        attempt,
+                        waited_secs = started.elapsed().as_secs(),
+                        error = %err,
+                        "背景重試仍連不上；相關路由持續回 503，GET /api/v1/ops/health 會標示 down"
+                    );
+                } else {
+                    tracing::debug!(backend = name, attempt, error = %err, "背景重試未連上");
+                }
+                delay = (delay * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
 }
 
 async fn connect_postgres(cfg: &AppConfig) -> Result<PostgresCanonicalStore, String> {

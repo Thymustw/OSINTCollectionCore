@@ -233,6 +233,51 @@ impl ReadyCheck for GraphCheck {
     }
 }
 
+/// 啟動後才可能接上的後端（見 [`crate::state::Late`]）的健康檢查。
+///
+/// 還沒接上 → **down**，訊息寫明「背景重試中」。刻意不列進 `not_configured`：
+/// 那一欄的意思是「沒設定、去看設定檔」，這裡是設定了但還連不上——§29 那五天
+/// 就是因為這個狀態沒有出現在健康檢查裡，才沒有人發現。
+/// 接上之後委派給 `probe` 產生的實際探活。
+pub struct LateCheck<T> {
+    name: &'static str,
+    slot: crate::state::Late<T>,
+    probe: fn(&T) -> Arc<dyn HealthProvider>,
+}
+
+impl<T> LateCheck<T> {
+    #[must_use]
+    pub fn new(
+        name: &'static str,
+        slot: crate::state::Late<T>,
+        probe: fn(&T) -> Arc<dyn HealthProvider>,
+    ) -> Self {
+        Self { name, slot, probe }
+    }
+}
+
+#[async_trait]
+impl<T: Send + Sync + 'static> ReadyCheck for LateCheck<T> {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    async fn check(&self) -> CheckResult {
+        match self.slot.get() {
+            Some(value) => {
+                BackendCheck::new(self.name, (self.probe)(value))
+                    .check()
+                    .await
+            }
+            None => CheckResult::down(
+                self.name,
+                "尚未接上（osint-api 背景重試中；OpenSearch 冷開機約需 3 分鐘）。\
+                 持續這個狀態請看 osint-api log 的「仍連不上」",
+            ),
+        }
+    }
+}
+
 /// `GET /ops/health` 的回應。
 #[derive(Debug, Clone, Serialize)]
 pub struct OpsHealth {
@@ -1264,11 +1309,12 @@ pub async fn chunks(
     principal: Principal,
 ) -> Result<Json<ChunkOpsView>, ApiError> {
     principal.role.require(Permission::Read)?;
-    let c = state.chunks.as_ref().ok_or_else(|| {
+    let c = state.chunks.get().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
-            "段落對帳未接上 PostgreSQL 或 OpenSearch。請確認兩者設定並重啟 osint-api",
+            "段落對帳未接上 PostgreSQL 或 OpenSearch（OpenSearch 由 osint-api 在背景重試）。\
+             持續 503 請確認兩者設定並看 GET /api/v1/ops/health",
         )
     })?;
     let stats = c.store.chunk_stats().await.map_err(storage_error)?;
@@ -1561,6 +1607,42 @@ mod tests {
     const STATUS: &str = "Name:\tosint-api\nThreads:\t9\nVmSize:\t 2097152 kB\nVmHWM:\t   65536 kB\nVmRSS:\t   32768 kB\n";
     // 欄位取自真實的 /proc/self/stat，utime=123、stime=45。
     const STAT: &str = "1234 (osint-api) S 1 1234 1234 0 -1 4194304 1000 0 0 0 123 45 0 0 20 0 9 0 100 2147483648 8192 18446744073709551615";
+
+    /// §29：還沒接上時 `/ops/health` 必須看得到 down（舊版是根本不在名單裡）；
+    /// 背景任務掛上後，同一個檢查物件改成實際探活。
+    #[tokio::test]
+    async fn late_check_is_down_until_attached_then_probes() {
+        let slot: crate::state::Late<storage_core::mock::MockSearchStore> =
+            crate::state::Late::empty();
+        let check = LateCheck::new("opensearch", slot.clone(), |s| Arc::new(s.clone()));
+
+        let before = check.check().await;
+        assert!(!before.healthy);
+        assert_eq!(before.name, "opensearch");
+        assert!(before.message.contains("背景重試"), "{}", before.message);
+
+        assert!(slot.set(Arc::new(storage_core::mock::MockSearchStore::default())));
+        let after = check.check().await;
+        assert!(after.healthy, "{}", after.message);
+        assert_eq!(after.name, "opensearch");
+    }
+
+    #[test]
+    fn late_sets_once_and_clones_share_the_slot() {
+        let slot: crate::state::Late<u32> = None.into();
+        let handler_view = slot.clone();
+        assert!(handler_view.get().is_none());
+        assert!(slot.set(Arc::new(1)));
+        assert_eq!(
+            handler_view.get().map(|v| **v),
+            Some(1),
+            "clone 要看得到背景掛上的值"
+        );
+        assert!(!slot.set(Arc::new(2)), "只會連上一次，不覆寫");
+        assert_eq!(handler_view.get().map(|v| **v), Some(1));
+        let preset: crate::state::Late<u32> = Some(Arc::new(7)).into();
+        assert!(preset.is_some());
+    }
 
     #[test]
     fn parses_memory_and_cpu() {
