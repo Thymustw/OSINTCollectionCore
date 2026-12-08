@@ -52,6 +52,17 @@ struct GraphInner {
     /// 記憶體版 projection checkpoint。給 graph-worker 單元測試走 `rebuild()`。
     checkpoints: HashMap<String, ProjectionCheckpoint>,
     rebuilds: HashMap<String, RebuildStatus>,
+    /// 共現邊的 (rebuild_epoch, projected_at_ms)。只有走 `upsert_cooccurrence_edge` 寫的邊有；
+    /// 用 `upsert_edge` 直接寫的共現邊視為 (None, 0)，與 Neo4j adapter「缺屬性視為 0」一致。
+    cooc_meta: HashMap<RelationshipId, (Option<uuid::Uuid>, i64)>,
+    /// 邏輯時鐘：每次 `projection_clock_ms`／`upsert_cooccurrence_edge` 前進 1，
+    /// 讓測試裡「誰先誰後」是確定的（真實後端用伺服器時間）。
+    clock: i64,
+    /// 測試用：下一次以 `Some(epoch)` 呼叫 `upsert_cooccurrence_edge` 時，**之後**再以事件路徑
+    /// （epoch = None）寫入這些邊，模擬 rebuild 進行中另一個行程寫入。
+    inject_on_rebuild_upsert: Vec<GraphEdge>,
+    /// 測試用：這些 relationship_id 的 `upsert_cooccurrence_edge` 回錯。
+    fail_cooc_upsert: HashSet<RelationshipId>,
 }
 
 /// 記憶體圖。CRUD 與有界遍歷足夠讓上層測試寫，不是 Neo4j 語意模擬器。
@@ -71,6 +82,160 @@ impl MockGraphStore {
         self.inner.lock().map_err(|_| StorageError::Unknown {
             backend: "mock-graph",
             message: "MockGraphStore mutex 已中毒（先前有 panic 持有鎖）。請重開測試行程".into(),
+        })
+    }
+
+    /// **測試用**：直接看儲存層裡的那條邊，不經任何讀取過濾。
+    ///
+    /// 共現邊在 `GraphStore` 讀取方法裡看不到（ADR-016 D9 M4-1），conformance
+    /// 要用這個確認「邊真的寫進去了」，才能證明「讀不到」是排除生效而不是沒寫入。
+    /// 不在 `GraphStore` trait 上，Graph API 碰不到。
+    pub fn stored_edge(&self, relationship_id: &RelationshipId) -> Option<GraphEdge> {
+        self.lock().ok()?.edges.get(relationship_id).cloned()
+    }
+
+    /// **測試用**：共現邊的 `rebuild_epoch`。外層 `None` = 沒有 metadata（不是共現寫入路徑寫的）。
+    pub fn cooccurrence_epoch(
+        &self,
+        relationship_id: &RelationshipId,
+    ) -> Option<Option<uuid::Uuid>> {
+        self.lock()
+            .ok()?
+            .cooc_meta
+            .get(relationship_id)
+            .map(|(e, _)| *e)
+    }
+
+    /// **測試用**：見 [`GraphInner::inject_on_rebuild_upsert`]。
+    pub fn inject_event_write_during_rebuild(&self, edge: GraphEdge) {
+        if let Ok(mut inner) = self.lock() {
+            inner.inject_on_rebuild_upsert.push(edge);
+        }
+    }
+
+    /// **測試用**：讓這條共現邊的 `upsert_cooccurrence_edge` 回 `Unavailable`。
+    pub fn fail_cooccurrence_upsert(&self, relationship_id: RelationshipId) {
+        if let Ok(mut inner) = self.lock() {
+            inner.fail_cooc_upsert.insert(relationship_id);
+        }
+    }
+
+    /// 全部邊數（含共現邊，不經讀取過濾）。
+    #[must_use]
+    pub fn stored_edge_count(&self) -> usize {
+        self.lock().map(|i| i.edges.len()).unwrap_or(0)
+    }
+}
+
+fn mock_cooc_upsert(
+    inner: &mut GraphInner,
+    edge: &GraphEdge,
+    epoch: Option<uuid::Uuid>,
+) -> Result<(), StorageError> {
+    if !crate::traits::is_cooccurrence_relationship_type(&edge.relationship_type) {
+        return Err(StorageError::ConstraintViolation {
+            message: format!(
+                "upsert_cooccurrence_edge 只收 co_occurs_with，收到 `{}`",
+                edge.relationship_type
+            ),
+        });
+    }
+    if edge.source == edge.target {
+        return Err(StorageError::ConstraintViolation {
+            message: "共現邊的 source 與 target 不能是同一個節點".into(),
+        });
+    }
+    if !inner.nodes.contains_key(&edge.source) || !inner.nodes.contains_key(&edge.target) {
+        return Err(StorageError::NotFound {
+            message: format!(
+                "upsert_cooccurrence_edge 找不到端點節點（source={} target={}）。請先 upsert_node",
+                edge.source, edge.target
+            ),
+        });
+    }
+    inner.clock += 1;
+    let at = inner.clock;
+    inner.edges.insert(edge.relationship_id, edge.clone());
+    inner.cooc_meta.insert(edge.relationship_id, (epoch, at));
+    Ok(())
+}
+
+#[async_trait]
+impl crate::graph_projection::CooccurrenceEdgeStore for MockGraphStore {
+    async fn upsert_cooccurrence_edge(
+        &self,
+        edge: &GraphEdge,
+        rebuild_epoch: Option<uuid::Uuid>,
+    ) -> Result<(), StorageError> {
+        let mut inner = self.lock()?;
+        if inner.fail_cooc_upsert.contains(&edge.relationship_id) {
+            return Err(StorageError::Unavailable {
+                backend: "mock-graph",
+                message: "測試注入的共現邊寫入失敗".into(),
+            });
+        }
+        mock_cooc_upsert(&mut inner, edge, rebuild_epoch)?;
+        if rebuild_epoch.is_some() {
+            for injected in std::mem::take(&mut inner.inject_on_rebuild_upsert) {
+                mock_cooc_upsert(&mut inner, &injected, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn projection_clock_ms(&self) -> Result<i64, StorageError> {
+        let mut inner = self.lock()?;
+        inner.clock += 1;
+        Ok(inner.clock)
+    }
+
+    async fn sweep_stale_cooccurrence_edges(
+        &self,
+        epoch: uuid::Uuid,
+        written_before_ms: i64,
+        limit: u32,
+    ) -> Result<u64, StorageError> {
+        let limit = crate::graph_projection::clamp_sweep_batch(limit) as usize;
+        let mut inner = self.lock()?;
+        let mut stale: Vec<RelationshipId> = inner
+            .edges
+            .values()
+            .filter(|e| crate::traits::is_cooccurrence_relationship_type(&e.relationship_type))
+            .filter(|e| {
+                let (e_epoch, at) = inner
+                    .cooc_meta
+                    .get(&e.relationship_id)
+                    .copied()
+                    .unwrap_or((None, 0));
+                e_epoch != Some(epoch) && at < written_before_ms
+            })
+            .map(|e| e.relationship_id)
+            .collect();
+        stale.sort();
+        stale.truncate(limit);
+        for rid in &stale {
+            inner.edges.remove(rid);
+            inner.cooc_meta.remove(rid);
+        }
+        Ok(stale.len() as u64)
+    }
+}
+
+#[async_trait]
+impl crate::graph_projection::GraphProjectionCounts for MockGraphStore {
+    async fn graph_projection_counts(
+        &self,
+    ) -> Result<crate::graph_projection::GraphProjectionCountsSnapshot, StorageError> {
+        let inner = self.lock()?;
+        let cooc = inner
+            .edges
+            .values()
+            .filter(|e| crate::traits::is_cooccurrence_relationship_type(&e.relationship_type))
+            .count() as u64;
+        Ok(crate::graph_projection::GraphProjectionCountsSnapshot {
+            entity_nodes: inner.nodes.len() as u64,
+            relationship_edges: inner.edges.len() as u64 - cooc,
+            cooccurrence_edges: cooc,
         })
     }
 }
@@ -104,9 +269,9 @@ impl GraphStore for MockGraphStore {
                         .into(),
             });
         }
-        self.lock()?
-            .edges
-            .insert(edge.relationship_id, edge.clone());
+        let mut inner = self.lock()?;
+        inner.edges.insert(edge.relationship_id, edge.clone());
+        // 一般 upsert_edge 不蓋 epoch／時間戳（同 Neo4j adapter 的 ON MATCH 不動這兩個屬性）。
         Ok(())
     }
 
@@ -116,11 +281,17 @@ impl GraphStore for MockGraphStore {
         inner
             .edges
             .retain(|_, e| e.source != *entity_id && e.target != *entity_id);
+        let GraphInner {
+            edges, cooc_meta, ..
+        } = &mut *inner;
+        cooc_meta.retain(|rid, _| edges.contains_key(rid));
         Ok(())
     }
 
     async fn delete_edge(&self, relationship_id: &RelationshipId) -> Result<(), StorageError> {
-        self.lock()?.edges.remove(relationship_id);
+        let mut inner = self.lock()?;
+        inner.edges.remove(relationship_id);
+        inner.cooc_meta.remove(relationship_id);
         Ok(())
     }
 
@@ -129,6 +300,7 @@ impl GraphStore for MockGraphStore {
         entity_id: &EntityId,
         options: &GraphTraversalOptions,
     ) -> Result<Vec<GraphNode>, StorageError> {
+        crate::traits::reject_cooccurrence_filter(options)?;
         check_hops(options.max_hops)?;
         let inner = self.lock()?;
         let mut nodes = neighborhood(&inner, entity_id, options);
@@ -145,6 +317,7 @@ impl GraphStore for MockGraphStore {
         entity_id: &EntityId,
         options: &GraphTraversalOptions,
     ) -> Result<Vec<GraphEdge>, StorageError> {
+        crate::traits::reject_cooccurrence_filter(options)?;
         check_hops(options.max_hops)?;
         let inner = self.lock()?;
         let dist = reachable_dist(&inner, entity_id, options);
@@ -169,6 +342,7 @@ impl GraphStore for MockGraphStore {
         to: &EntityId,
         options: &GraphTraversalOptions,
     ) -> Result<Option<GraphPath>, StorageError> {
+        crate::traits::reject_cooccurrence_filter(options)?;
         check_hops(options.max_hops)?;
         let inner = self.lock()?;
         Ok(find_shortest_path(&inner, from, to, options))
@@ -182,6 +356,7 @@ impl GraphStore for MockGraphStore {
                     .into(),
             });
         }
+        crate::traits::reject_cooccurrence_filter(&query.options)?;
         check_hops(query.options.max_hops)?;
         let inner = self.lock()?;
         let mut paths = Vec::new();
@@ -252,6 +427,7 @@ impl GraphStore for MockGraphStore {
         let mut inner = self.lock()?;
         inner.nodes.clear();
         inner.edges.clear();
+        inner.cooc_meta.clear();
         Ok(())
     }
 }
@@ -318,6 +494,11 @@ fn check_hops(max_hops: u32) -> Result<(), StorageError> {
 }
 
 fn edge_matches(edge: &GraphEdge, options: &GraphTraversalOptions) -> bool {
+    // 共現邊在所有讀取路徑都看不到（ADR-016 D9 M4-1）。mock 的遍歷全部經過這裡，
+    // 所以 BFS／最短路徑／bounded walk／relationships 都不會走上它。
+    if crate::traits::is_cooccurrence_relationship_type(&edge.relationship_type) {
+        return false;
+    }
     if let Some(types) = &options.relationship_types
         && !types.iter().any(|t| t == &edge.relationship_type)
     {
@@ -1362,6 +1543,7 @@ mod tests {
             confidence: conf,
             first_seen: ts(0),
             last_seen: ts(100),
+            document_count: None,
         }
     }
 
@@ -1430,6 +1612,14 @@ mod tests {
         let g = MockGraphStore::new();
         g.delete_node(&nid(99)).await.unwrap();
         g.delete_edge(&rid(99)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mock_satisfies_cooccurrence_sweep_and_counts_contract() {
+        let g = MockGraphStore::new();
+        crate::conformance::assert_cooccurrence_sweep_and_counts(&g)
+            .await
+            .expect("mock 共現 sweep／計數契約");
     }
 
     #[tokio::test]
@@ -1670,6 +1860,7 @@ mod tests {
                 confidence: 1.0,
                 first_seen: ts(0),
                 last_seen: ts(1),
+                document_count: None,
             })
             .await
             .unwrap_err();

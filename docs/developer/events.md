@@ -124,7 +124,7 @@ Partition key：job 派工使用 `job_id`（TECH_STACK 預設表沒有 job；這
 
 ⚠️ indexer 是批次消費者：**offset 只在 bulk flush 成功之後才提交**。先提交再送出的話，flush 失敗或行程被殺時那一批會永遠不進 index 且沒有任何跡象。理由與批次／backpressure 設計見 `docs/developer/indexer.md`。
 
-`osint-graph-worker` 同一個 consumer group 訂閱**兩個** topic：`relationship.changed` 與 `job.dispatched`（靠 `EventEnvelope.event_type` 分流）。`relationship.changed` 逐筆寫進 Neo4j（沒有 bulk API，不累積批次）。**只有兩端都是 Entity 的邊才進圖**——Document→Entity（例如 `mentions`）會被跳過，這是預期行為不是錯誤。事件內容不可信，`confidence`／時間戳／型別一律重讀 PostgreSQL。offset 在成功或優雅跳過（非 Entity 端點／race 刪除）之後才提交；Neo4j 寫入失敗不提交。`job.dispatched` 只處理 `job_type == "graph_rebuild"`（其餘忽略但仍提交 offset），跑非破壞性 rebuild 並把 Job 狀態從 `Running` 轉到 `Completed`／`Failed`——執行完不管成敗都提交 offset，跟 `relationship.changed` 的規則不同（job 跑失敗重送只會撞狀態機合法性檢查造成迴圈，不是消費事件失敗）。`--rebuild`／`--rebuild --drop`（CLI）與 `POST /api/v1/graph/rebuild`（API，只會非破壞性，`--drop` 不透過 API 開放）都是從 PostgreSQL 全量重建。細節見 `docs/developer/graph-worker.md`。
+`osint-graph-worker` 同一個 consumer group 訂閱**三個** topic：`relationship.changed`、`cooccurrence.changed`（2026-12-08，M4-3）與 `job.dispatched`（靠 `EventEnvelope.event_type` 分流）。`relationship.changed` 逐筆寫進 Neo4j（沒有 bulk API，不累積批次）。**只有兩端都是 Entity 的邊才進圖**——Document→Entity（例如 `mentions`）會被跳過，這是預期行為不是錯誤。事件內容不可信，`confidence`／時間戳／型別一律重讀 PostgreSQL。offset 在成功或優雅跳過（非 Entity 端點／race 刪除）之後才提交；Neo4j 寫入失敗不提交。`job.dispatched` 只處理 `job_type == "graph_rebuild"`（其餘忽略但仍提交 offset），跑非破壞性 rebuild 並把 Job 狀態從 `Running` 轉到 `Completed`／`Failed`——執行完不管成敗都提交 offset，跟 `relationship.changed` 的規則不同（job 跑失敗重送只會撞狀態機合法性檢查造成迴圈，不是消費事件失敗）。`--rebuild`／`--rebuild --drop`（CLI）與 `POST /api/v1/graph/rebuild`（API，只會非破壞性，`--drop` 不透過 API 開放）都是從 PostgreSQL 全量重建。細節見 `docs/developer/graph-worker.md`。
 
 `graph.sync.requested`／`graph.sync.completed` 目前**沒有生產者與消費者**：重建走 `osint-graph-worker --rebuild`（CLI）而不是事件。topic 名稱保留在 `EventTopic`。
 
@@ -216,6 +216,47 @@ document.chunked
 消費者（2026-11-24，M2）：`osint-chunk-embedder`（consumer group `osint-chunk-embedder`）。**只取 `document_id`**，
 段落一律從 PostgreSQL 重讀（事件內容不可信、也可能是舊的），向量寫 OpenSearch `osint-chunks`。
 重讀後文件不在、已標重複、或段落表裡沒有段落（例如 chunk-worker 發出 `chunk_count: 0` 的情況）時，刪掉該文件的全部向量。見 `docs/developer/chunk-embedder.md`。
+
+### V0.4 前置新增（ADR-016 D9 M4-2，段落共現投影，2026-12-08）
+
+```text
+cooccurrence.changed
+```
+
+`EventTopic::CooccurrenceChanged`，typed payload `core_events::CooccurrenceChanged`。
+
+| 項目 | 內容 |
+|---|---|
+| 生產者 | `osint-cooccurrence-worker`（事件模式與 `--rebuild` 同一路徑）。**走 transactional outbox**（owner 裁決 D9-8）：`begin → tx.chunk_entities().replace_document_mapping → 依 delta 寫 0..N 列 → commit`，郵差在 `osint-api` |
+| 何時發 | delta 的 `changed_pairs()` 非空——`document_count` 有變的配對：新增（+1）、遞減（−1）、歸零刪除。**delta 為空（重送、rebuild 結果相同）不發** |
+| 消費者 | `osint-graph-worker`（M4-3，2026-12-08；consumer group 同 `relationship.changed`）。逐對回 PG 讀當下值，寫／刪 `CO_OCCURS_WITH` 邊；payload 不合格（a ≥ b、超過 500 對、`part`／`parts` 不合理）寫 failed_events 後提交。見 `docs/developer/graph-worker.md`「共現邊」 |
+| partition key | `document_id` |
+| envelope `correlation_id` | `document_id` |
+
+payload：
+
+```json
+{
+  "document_id": "0193…",
+  "pairs": [["0193…a", "0193…b"], ["0193…a", "0193…c"]],
+  "part": 1,
+  "parts": 1
+}
+```
+
+- `pairs`：每對 `[a, b]`、`a < b`（UUID 位元組序，同 `storage_core::EntityPair`），整則依 (a, b) 升序、無重複。
+  用兩元素陣列而不是 `{a, b}` 物件：一則最多 500 對，省掉每對兩個鍵名；順序本身就是契約（a < b）。
+- **不帶 `document_count`**：consumer 必須回 PostgreSQL 讀 `entity_cooccurrences` 當下值（讀不到＝已歸零 → 刪邊）。
+  所以重送、亂序、跨文件交錯都不影響正確性——事件只是「這幾對要重讀」的通知。
+- **每則最多 `COOCCURRENCE_CHANGED_MAX_PAIRS` = 500 對**，超過切多則（`part` 1 起算、`parts` 是總則數，
+  各則互不重疊、聯集＝這次的變動集合）。500 對約 40 KB，遠低於 broker 1 MB 訊息上限。
+  切分是純函式 `CooccurrenceChanged::split`，`cooccurrence_changed_part_count(n)` 只算則數。
+  單份文件抽取上限 500 個實體，理論上最多 C(500,2)=124,750 對 → 250 則；預設 K=50 時單段最多 1,225 對。
+
+**partition key 用 `document_id`，偏離 `TECH_STACK.md`「entity → entity_id」的預設。** 理由：一則涵蓋多個
+entity（最多 500 對、上千個 entity），沒有單一 entity_id 可用；而 consumer 回 PG 讀當下的 `document_count`，
+正確性**不依賴**同一對的事件順序，所以不需要用 pair 當 key 去保證同一對進同一 partition。用 `document_id`
+讓同一份文件的多則（`part`）落在同一 partition、依序處理。
 
 ## Broker health check
 

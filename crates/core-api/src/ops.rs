@@ -14,7 +14,8 @@
 //!   `?type=` 可依 job type 過濾。
 //! * `POST /ops/jobs/purge`：admin。手動跑 jobs 保留期限（可 dry-run）。
 //!   空 body `{}` 套用 `[retention.jobs]`；自訂需同時給 job_type／statuses／older_than_days。
-//! * `GET /ops/graph`：圖投影 lag 與 rebuild 狀態。沒接 Neo4j 回 503。
+//! * `GET /ops/graph`：圖投影 lag、rebuild 狀態與 PG↔Neo4j 計數對帳（`counts`）。沒接 Neo4j 回 503；
+//!   只有計數查不到（逾時、查詢失敗）時 `counts: null` 並附 `counts_error`，不 503。
 //! * `GET /ops/failed-events`：永久失敗的事件清單（ADR-008）。支援依 topic、
 //!   是否已重放過濾，cursor 分頁（SPEC §31）。
 //! * `POST /ops/failed-events/{id}/replay`：把一則失敗事件的原始 envelope 重發回它
@@ -1244,10 +1245,135 @@ pub struct GraphProjectionView {
     pub projection: String,
     pub lag: storage_core::ProjectionLag,
     pub rebuild: storage_core::RebuildStatus,
+    /// PG（canonical）對 Neo4j（投影）的計數對帳（ADR-016 D9 M4-4）。查不到時 `null`，
+    /// 原因在 [`Self::counts_error`]。新增欄位，既有欄位不變（API_COMPATIBILITY.md §2）。
+    pub counts: Option<GraphCountsView>,
+    pub counts_error: Option<String>,
+}
+
+/// 一項計數：PG 應有多少、Neo4j 實際多少、`diff = neo4j − pg`（正＝圖上多、負＝圖上少）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CountPair {
+    pub pg: u64,
+    pub neo4j: u64,
+    pub diff: i64,
+}
+
+impl CountPair {
+    #[must_use]
+    pub fn new(pg: u64, neo4j: u64) -> Self {
+        let diff = i64::try_from(neo4j)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(pg).unwrap_or(i64::MAX));
+        Self { pg, neo4j, diff }
+    }
+}
+
+/// relationship 邊。`pg` = 兩端都在 entities 表且非自環的 relationships 列（graph-worker 投影條件）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RelationshipCountPair {
+    #[serde(flatten)]
+    pub count: CountPair,
+    /// 其中一端已合併的列（仍會投影；merge 會改寫端點，正常為 0）。
+    pub pg_touching_merged: u64,
+}
+
+/// 共現邊。`pg` = 兩端存在且未合併、應上圖的配對數，**不是** `entity_cooccurrences` 總列數。
+/// 總列數與差額（一端已合併／不存在而刻意不上圖）另外列，給「PG 有 N 對、圖上只有 M 條」的判讀用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CooccurrenceCountPair {
+    #[serde(flatten)]
+    pub count: CountPair,
+    /// `entity_cooccurrences` 總列數（同 `GET /ops/cooccurrence` 的 `pairs`）。
+    pub pg_pairs_total: u64,
+    pub pg_merged_endpoint: u64,
+    pub pg_missing_endpoint: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GraphCountsView {
+    /// `:Entity` 節點。`pg` = 應投影邊的端點聯集。`--rebuild`（不 drop）不刪節點，
+    /// 所以 `diff > 0` 可能只是邊被刪後留下的孤立節點。
+    pub entity_nodes: CountPair,
+    pub relationship_edges: RelationshipCountPair,
+    pub cooccurrence_edges: CooccurrenceCountPair,
+    /// 三項 `diff` 都是 0。兩邊不是同一瞬間取的：寫入進行中會跳動，穩定後才有對帳意義。
+    pub in_sync: bool,
+}
+
+impl GraphCountsView {
+    #[must_use]
+    pub fn new(
+        pg: &storage_core::GraphSourceCountsSnapshot,
+        neo4j: &storage_core::GraphProjectionCountsSnapshot,
+    ) -> Self {
+        let entity_nodes = CountPair::new(pg.entity_nodes, neo4j.entity_nodes);
+        let relationship_edges = RelationshipCountPair {
+            count: CountPair::new(pg.relationship_edges, neo4j.relationship_edges),
+            pg_touching_merged: pg.relationship_edges_touching_merged,
+        };
+        let cooccurrence_edges = CooccurrenceCountPair {
+            count: CountPair::new(pg.cooccurrence_pairs_projectable, neo4j.cooccurrence_edges),
+            pg_pairs_total: pg.cooccurrence_pairs,
+            pg_merged_endpoint: pg.cooccurrence_pairs_merged_endpoint,
+            pg_missing_endpoint: pg.cooccurrence_pairs_missing_endpoint,
+        };
+        let in_sync = entity_nodes.diff == 0
+            && relationship_edges.count.diff == 0
+            && cooccurrence_edges.count.diff == 0;
+        Self {
+            entity_nodes,
+            relationship_edges,
+            cooccurrence_edges,
+            in_sync,
+        }
+    }
+}
+
+/// 計數查詢的逾時。兩邊各自套。Neo4j 的三個 count 走 count store；PG 那支會 JOIN
+/// relationships／entity_cooccurrences，開發 DB 量級遠低於這個值。
+pub const GRAPH_COUNTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 取兩邊計數。任何一邊沒接上、失敗或逾時都回 `Err(原因)`，由呼叫端放進 `counts_error`。
+async fn graph_counts(gp: &crate::state::GraphProjectionState) -> Result<GraphCountsView, String> {
+    let neo4j = gp.counts.as_ref().ok_or_else(|| {
+        "圖計數未接上 Neo4j（graph_projection.counts 未設定）。請確認 [storage.graph] 設定並重啟 osint-api"
+            .to_string()
+    })?;
+    let pg = gp.source.as_ref().ok_or_else(|| {
+        "PG 側計數未接上（graph_projection.source 未設定）。請確認 DATABASE_URL 並重啟 osint-api"
+            .to_string()
+    })?;
+    let timeout_msg = |side: &str| {
+        format!(
+            "{side} 計數查詢超過 {} 秒逾時。lag／rebuild 仍有效；稍後重試，持續逾時請看 GET /api/v1/ops/health",
+            GRAPH_COUNTS_TIMEOUT.as_secs()
+        )
+    };
+    let (n, p) = tokio::join!(
+        tokio::time::timeout(GRAPH_COUNTS_TIMEOUT, neo4j.graph_projection_counts()),
+        tokio::time::timeout(GRAPH_COUNTS_TIMEOUT, pg.graph_source_counts()),
+    );
+    let n = n.map_err(|_| timeout_msg("Neo4j"))?.map_err(|err| {
+        format!(
+            "Neo4j 計數查詢失敗：{}",
+            StorageError::sanitize(&err.to_string())
+        )
+    })?;
+    let p = p.map_err(|_| timeout_msg("PostgreSQL"))?.map_err(|err| {
+        format!(
+            "PostgreSQL 計數查詢失敗：{}",
+            StorageError::sanitize(&err.to_string())
+        )
+    })?;
+    Ok(GraphCountsView::new(&p, &n))
 }
 
 /// `GET /api/v1/ops/graph`。viewer 以上。沒接上 Neo4j 回 503，
 /// 不影響 `/ops/health`（那邊已經有 `neo4j`／`neo4j_bolt` 兩筆）。
+///
+/// 計數（`counts`）查不到只會讓 `counts` 為 `null`、`counts_error` 說明原因，**不 503**：
+/// lag 與 rebuild 狀態仍然有用。判讀見 `docs/operations/OPERATIONS.md`「圖投影計數對帳」。
 ///
 /// 唯讀、不寫稽核——跟 `/ops/queues`／`/ops/dlq` 同一級。
 pub async fn graph_projection(
@@ -1272,10 +1398,19 @@ pub async fn graph_projection(
         .rebuild_status(&gp.projection)
         .await
         .map_err(storage_error)?;
+    let (counts, counts_error) = match graph_counts(gp).await {
+        Ok(view) => (Some(view), None),
+        Err(reason) => {
+            tracing::warn!(reason = %reason, "GET /ops/graph 計數查不到，counts 回 null");
+            (None, Some(reason))
+        }
+    };
     Ok(Json(GraphProjectionView {
         projection: gp.projection.clone(),
         lag,
         rebuild,
+        counts,
+        counts_error,
     }))
 }
 
@@ -1847,5 +1982,131 @@ mod tests {
         let h = health_now(&c, Utc::now());
         assert_eq!(h.next_attempt_at, None);
         assert!(!h.healthy);
+    }
+
+    /// `/ops/graph` 計數：diff 方向（neo4j − pg）、in_sync、扁平化後的 JSON 鍵。
+    #[test]
+    fn graph_counts_view_diff_sign_and_shape() {
+        let pg = storage_core::GraphSourceCountsSnapshot {
+            relationship_edges: 280,
+            relationship_edges_touching_merged: 0,
+            cooccurrence_pairs: 1806,
+            cooccurrence_pairs_projectable: 1700,
+            cooccurrence_pairs_merged_endpoint: 106,
+            cooccurrence_pairs_missing_endpoint: 0,
+            entity_nodes: 1276,
+        };
+        let neo = storage_core::GraphProjectionCountsSnapshot {
+            entity_nodes: 0,
+            relationship_edges: 281,
+            cooccurrence_edges: 1700,
+        };
+        let v = GraphCountsView::new(&pg, &neo);
+        assert_eq!(v.entity_nodes.diff, -1276, "空圖 → 負");
+        assert_eq!(v.relationship_edges.count.diff, 1, "圖上多 → 正");
+        assert_eq!(
+            v.cooccurrence_edges.count.diff, 0,
+            "比的是可上圖的 1700，不是 1806"
+        );
+        assert!(!v.in_sync);
+        let json = serde_json::to_value(v).unwrap();
+        assert_eq!(
+            json["cooccurrence_edges"],
+            json!({"pg": 1700, "neo4j": 1700, "diff": 0, "pg_pairs_total": 1806,
+                   "pg_merged_endpoint": 106, "pg_missing_endpoint": 0})
+        );
+        assert_eq!(
+            json["entity_nodes"],
+            json!({"pg": 1276, "neo4j": 0, "diff": -1276})
+        );
+        let ok = GraphCountsView::new(
+            &pg,
+            &storage_core::GraphProjectionCountsSnapshot {
+                entity_nodes: 1276,
+                relationship_edges: 280,
+                cooccurrence_edges: 1700,
+            },
+        );
+        assert!(ok.in_sync);
+    }
+
+    struct SlowCounts;
+    #[async_trait]
+    impl HealthProvider for SlowCounts {
+        async fn health(&self) -> Result<storage_core::StorageHealth, StorageError> {
+            Ok(storage_core::StorageHealth::ok("slow", "ok"))
+        }
+    }
+    #[async_trait]
+    impl storage_core::GraphProjectionCounts for SlowCounts {
+        async fn graph_projection_counts(
+            &self,
+        ) -> Result<storage_core::GraphProjectionCountsSnapshot, StorageError> {
+            tokio::time::sleep(GRAPH_COUNTS_TIMEOUT * 3).await;
+            Ok(Default::default())
+        }
+    }
+    struct FailingSource;
+    #[async_trait]
+    impl storage_core::GraphSourceCounts for FailingSource {
+        async fn graph_source_counts(
+            &self,
+        ) -> Result<storage_core::GraphSourceCountsSnapshot, StorageError> {
+            Err(StorageError::Unavailable {
+                backend: "postgres",
+                message: "連不上 postgres://user:secret@db:5432/x".into(),
+            })
+        }
+    }
+    struct OkSource;
+    #[async_trait]
+    impl storage_core::GraphSourceCounts for OkSource {
+        async fn graph_source_counts(
+            &self,
+        ) -> Result<storage_core::GraphSourceCountsSnapshot, StorageError> {
+            Ok(Default::default())
+        }
+    }
+
+    fn gp(
+        counts: Option<Arc<dyn storage_core::GraphProjectionCounts + Send + Sync>>,
+        source: Option<Arc<dyn storage_core::GraphSourceCounts + Send + Sync>>,
+    ) -> crate::state::GraphProjectionState {
+        crate::state::GraphProjectionState {
+            store: Arc::new(storage_core::mock::MockGraphStore::new()),
+            projection: "p".into(),
+            counts,
+            source,
+        }
+    }
+
+    /// 計數逾時、查詢失敗、沒接上：都回 Err(原因)（handler 轉成 counts: null），不 panic、不 503。
+    /// 失敗訊息要過 sanitize（不能把 DSN 密碼帶到 Operations Center）。
+    /// 逾時那一段實際等 GRAPH_COUNTS_TIMEOUT（5 秒；workspace 的 tokio 沒開 test-util，不能暫停時鐘）。
+    #[tokio::test]
+    async fn graph_counts_errors_become_reasons() {
+        let mock: Arc<dyn storage_core::GraphProjectionCounts + Send + Sync> =
+            Arc::new(storage_core::mock::MockGraphStore::new());
+        let err = graph_counts(&gp(None, Some(Arc::new(OkSource))))
+            .await
+            .unwrap_err();
+        assert!(err.contains("未接上 Neo4j"), "{err}");
+        let err = graph_counts(&gp(Some(mock.clone()), None))
+            .await
+            .unwrap_err();
+        assert!(err.contains("PG 側"), "{err}");
+        let err = graph_counts(&gp(Some(Arc::new(SlowCounts)), Some(Arc::new(OkSource))))
+            .await
+            .unwrap_err();
+        assert!(err.contains("逾時"), "{err}");
+        let err = graph_counts(&gp(Some(mock.clone()), Some(Arc::new(FailingSource))))
+            .await
+            .unwrap_err();
+        assert!(err.contains("PostgreSQL 計數查詢失敗"), "{err}");
+        assert!(!err.contains("secret"), "要 sanitize：{err}");
+        let ok = graph_counts(&gp(Some(mock), Some(Arc::new(OkSource))))
+            .await
+            .unwrap();
+        assert!(ok.in_sync, "兩邊都 0");
     }
 }

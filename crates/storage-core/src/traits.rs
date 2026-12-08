@@ -19,6 +19,7 @@ use core_model::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::cooccurrence::ChunkEntityStore;
 use crate::error::StorageError;
 use crate::health::HealthProvider;
 use crate::outbox::EventOutboxStore;
@@ -1408,6 +1409,14 @@ pub trait Transaction: Send {
     /// `put_seed` 與 `enqueue_outbox` 要嘛一起成功、要嘛一起回滾。
     fn outbox(&self) -> &dyn EventOutboxStore;
 
+    /// 交易內的段落↔實體對應與共現寫入（ADR-016 D9 M4-2）。與 [`Self::store`]、
+    /// [`Self::outbox`] 是**同一條連線**：`replace_document_mapping` 與
+    /// `cooccurrence.changed` 的 `enqueue_outbox` 要嘛一起成功、要嘛一起回滾。
+    ///
+    /// 走這個 handle 時 adapter **不可再自開交易**（SQLite 不再 `BEGIN IMMEDIATE`、
+    /// PostgreSQL 不再 `pool.begin()`），寫入直接落在這條交易上。
+    fn chunk_entities(&self) -> &dyn ChunkEntityStore;
+
     /// 提交。`self: Box<Self>` 是為了保留 object safety
     /// （by-value `self` 的方法不能出現在 trait object 上）。
     async fn commit(self: Box<Self>) -> Result<(), StorageError>;
@@ -1856,6 +1865,11 @@ pub struct RebuildStatus {
     /// 失敗原因。**寫入前必須過 [`StorageError::sanitize`]**：重建的錯誤訊息常常
     /// 含後端 URL 或 DSN，而這一列會被 Operations Center 顯示出來。
     pub last_error: Option<String>,
+    /// 圖投影 `--rebuild` 的共現階段（ADR-016 D9 M4-4）。`scanned`／`written`／`failed`
+    /// 只算 relationship 階段，共現階段的計數在這裡。其他投影（搜尋 index）恆為 `None`，
+    /// `None` 時不序列化，既有回應位元組不變。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooccurrence: Option<crate::graph_projection::CooccurrenceRebuildStatus>,
 }
 
 impl RebuildStatus {
@@ -1871,6 +1885,7 @@ impl RebuildStatus {
             written: 0,
             failed: 0,
             last_error: None,
+            cooccurrence: None,
         }
     }
 }
@@ -1956,6 +1971,55 @@ pub struct GraphNode {
     pub attributes: Value,
 }
 
+/// 段落共現邊的 `GraphEdge.relationship_type`（也是 API 上的字串）。ADR-016 D9。
+///
+/// 共現邊**不是** canonical 的 [`Relationship`]，來源是 `entity_cooccurrences`
+/// 的彙總值，權重放在 [`GraphEdge::document_count`]。
+///
+/// # 讀取端排除（D9 M4-1）
+///
+/// 所有 `GraphStore` 的讀取方法（neighbors／relationships／shortest_path／query）
+/// 一律**看不到**這種邊，行為等同它不存在；`relationship_types` 指名它則回
+/// [`StorageError::ConstraintViolation`]，不靜默忽略。owner 裁決 D9-9：公開 API
+/// 在 GraphRAG 讀取端完成前不開放共現邊。寫入（`upsert_edge`）照常允許，
+/// 給 M4-3 的 graph-worker 用。
+pub const CO_OCCURS_WITH: &str = "co_occurs_with";
+
+/// [`CO_OCCURS_WITH`] 在圖後端的關聯型別名稱（Neo4j relationship type）。
+pub const CO_OCCURS_WITH_GRAPH_TYPE: &str = "CO_OCCURS_WITH";
+
+/// `relationship_types` 含共現邊時的錯誤訊息。core-api 回 400 與 adapter 的
+/// [`StorageError::ConstraintViolation`] 共用同一段文字。
+pub const COOCCURRENCE_QUERY_DISABLED_MESSAGE: &str = "relationship_types 含 co_occurs_with（段落共現邊）。\
+     共現邊尚未開放查詢，要等 GraphRAG 讀取端（ADR-016 D9）完成才會開放；\
+     請從 relationship_types 移除它";
+
+/// 判斷一個關聯型別字串是不是共現邊。
+///
+/// 與 Neo4j adapter 的型別正規化一致（大小寫不分、`-` 等同 `_`），
+/// 否則 `CO-OCCURS-WITH` 這類寫法會繞過排除。
+#[must_use]
+pub fn is_cooccurrence_relationship_type(raw: &str) -> bool {
+    raw.replace('-', "_").eq_ignore_ascii_case(CO_OCCURS_WITH)
+}
+
+/// `relationship_types` 指名共現邊時回 [`StorageError::ConstraintViolation`]。
+///
+/// 每個 `GraphStore` 讀取方法開頭都要呼叫，**放在任何 early return 之前**
+/// （例如 `max_hops == 0`、`from == to`），否則同一個非法參數有時錯、有時不錯。
+pub fn reject_cooccurrence_filter(options: &GraphTraversalOptions) -> Result<(), StorageError> {
+    if options
+        .relationship_types
+        .as_deref()
+        .is_some_and(|types| types.iter().any(|t| is_cooccurrence_relationship_type(t)))
+    {
+        return Err(StorageError::ConstraintViolation {
+            message: COOCCURRENCE_QUERY_DISABLED_MESSAGE.into(),
+        });
+    }
+    Ok(())
+}
+
 /// 圖投影上的一條邊。對應 canonical 的 [`Relationship`]，但只帶投影查詢需要的欄位。
 ///
 /// PostgreSQL 仍是 relationship truth（SPEC_V0.2 §8）；這裡是投影視圖，
@@ -1969,6 +2033,11 @@ pub struct GraphEdge {
     pub confidence: f64,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
+    /// 共現邊（[`CO_OCCURS_WITH`]）的權重：兩實體在幾份文件的同一段一起出現。
+    /// 其他型別是 `None`。`None` 時序列化**不輸出這個鍵**，既有回應的位元組不變
+    /// （API_COMPATIBILITY.md §2「new optional response fields」）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_count: Option<u32>,
 }
 
 /// 圖遍歷的共用過濾條件。對齊 SPEC_V0.2 §9：one hop / multi hop、
@@ -2285,6 +2354,71 @@ mod tests {
 
     fn ts(secs: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(1_757_000_000 + secs, 0).unwrap()
+    }
+
+    fn sample_edge(document_count: Option<u32>) -> GraphEdge {
+        GraphEdge {
+            relationship_id: uuid::Uuid::from_u128(1),
+            source: uuid::Uuid::from_u128(2),
+            target: uuid::Uuid::from_u128(3),
+            relationship_type: "mentions".into(),
+            confidence: 0.5,
+            first_seen: ts(0),
+            last_seen: ts(60),
+            document_count,
+        }
+    }
+
+    /// `document_count=None` 時與加欄位前的格式**位元組相同**（API_COMPATIBILITY.md §2：
+    /// 新增可選回應欄位是相容變更，前提是舊回應不變）。
+    #[test]
+    fn graph_edge_without_document_count_serializes_like_before() {
+        let json = serde_json::to_string(&sample_edge(None)).unwrap();
+        let legacy = concat!(
+            r#"{"relationship_id":"00000000-0000-0000-0000-000000000001","#,
+            r#""source":"00000000-0000-0000-0000-000000000002","#,
+            r#""target":"00000000-0000-0000-0000-000000000003","#,
+            r#""relationship_type":"mentions","confidence":0.5,"#,
+            r#""first_seen":"2025-09-04T15:33:20Z","last_seen":"2025-09-04T15:34:20Z"}"#
+        );
+        assert_eq!(json, legacy);
+        assert!(!json.contains("document_count"));
+        // 舊格式（沒有這個鍵）也要能反序列化。
+        let back: GraphEdge = serde_json::from_str(legacy).unwrap();
+        assert_eq!(back, sample_edge(None));
+    }
+
+    #[test]
+    fn graph_edge_with_document_count_serializes_the_key() {
+        let edge = sample_edge(Some(42));
+        let value = serde_json::to_value(&edge).unwrap();
+        assert_eq!(value["document_count"], 42);
+        let back: GraphEdge = serde_json::from_value(value).unwrap();
+        assert_eq!(back, edge);
+    }
+
+    #[test]
+    fn cooccurrence_type_detection_matches_adapter_normalization() {
+        for raw in [
+            "co_occurs_with",
+            "CO_OCCURS_WITH",
+            "co-occurs-with",
+            "Co_Occurs-With",
+        ] {
+            assert!(is_cooccurrence_relationship_type(raw), "{raw}");
+        }
+        for raw in ["mentions", "co_occurs", "co_occurs_with_x", ""] {
+            assert!(!is_cooccurrence_relationship_type(raw), "{raw}");
+        }
+        let mut o = GraphTraversalOptions::one_hop();
+        reject_cooccurrence_filter(&o).unwrap();
+        o.relationship_types = Some(vec!["mentions".into()]);
+        reject_cooccurrence_filter(&o).unwrap();
+        o.relationship_types = Some(vec!["mentions".into(), "CO-OCCURS-WITH".into()]);
+        assert!(matches!(
+            reject_cooccurrence_filter(&o),
+            Err(StorageError::ConstraintViolation { .. })
+        ));
     }
 
     #[test]

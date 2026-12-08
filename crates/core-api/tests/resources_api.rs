@@ -317,6 +317,63 @@ async fn viewer_may_post_graph_query_and_gets_503_without_neo4j() {
     );
 }
 
+/// `relationship_types` 含 `co_occurs_with`：四個圖讀取端點都回 400（ADR-016 D9-9，
+/// 共現邊暫不開放）。harness 沒接 Neo4j——拿到 400 而不是 503，證明參數檢查在
+/// 碰後端之前，不會因為後端狀態不同而時錯時不錯。
+#[tokio::test]
+async fn graph_endpoints_reject_cooccurrence_relationship_type_with_400() {
+    let (jwt, viewer) = issue_test_jwt(Role::Viewer);
+    let (app, _, _) = test_app_parts(jwt);
+    let id = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let mut requests = vec![
+        get(
+            &format!("/api/v1/graph/entities/{id}/neighbors?relationship_types=co_occurs_with"),
+            Some(&viewer),
+        ),
+        get(
+            &format!(
+                "/api/v1/graph/entities/{id}/relationships?relationship_types=mentions,co_occurs_with"
+            ),
+            Some(&viewer),
+        ),
+        get(
+            &format!(
+                "/api/v1/graph/path?from={id}&to={other}&max_hops=2&relationship_types=CO_OCCURS_WITH"
+            ),
+            Some(&viewer),
+        ),
+    ];
+    for pattern in [
+        json!({"kind": "neighbors"}),
+        json!({"kind": "relationships"}),
+        json!({"kind": "shortest_path", "to": other}),
+        json!({"kind": "bounded_walk", "end": null}),
+    ] {
+        requests.push(write(
+            "POST",
+            "/api/v1/graph/query",
+            Some(&viewer),
+            &json!({
+                "starts": [id],
+                "pattern": pattern,
+                "options": {"max_hops": 2, "relationship_types": ["co_occurs_with"]}
+            }),
+        ));
+    }
+    for request in requests {
+        let uri = request.uri().to_string();
+        let (status, body) = send(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["error"], "bad_request", "{uri}: {body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("co_occurs_with") && message.contains("尚未開放"),
+            "{uri}: 400 訊息要說明共現邊尚未開放：{body}"
+        );
+    }
+}
+
 /// 未認證打 `POST /graph/query` 仍是 401。
 #[tokio::test]
 async fn graph_query_requires_authentication() {

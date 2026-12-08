@@ -73,7 +73,7 @@ token 管理是 admin only**。角色是嚴格超集（admin ⊃ operator ⊃ vi
 | GET | `/api/v1/ops/queues` | viewer | 200／503 | consumer group lag。沒接 Redpanda 回 503 |
 | GET | `/api/v1/ops/dlq` | viewer | 200／503 | 失敗 Job 清單。`?limit=`、`?type=`（job type，例如 `collect`）。沒接 Postgres 回 503 |
 | POST | `/api/v1/ops/jobs/purge` | admin | 200／422／503 | 清除終態 job。`{}` 套用 `[retention.jobs]`；自訂需同時給 `job_type`、`statuses`、`older_than_days`。`dry_run` 只計數。非終態 422。稽核 `jobs.purge` |
-| GET | `/api/v1/ops/graph` | viewer | 200／503 | 圖投影 lag／rebuild。沒接 Neo4j 回 503 |
+| GET | `/api/v1/ops/graph` | viewer | 200／503 | 圖投影 lag／rebuild／PG↔Neo4j 計數（`counts`）。沒接 Neo4j 回 503；計數查不到時 `counts: null` 附 `counts_error` |
 | GET | `/api/v1/ops/chunks` | viewer | 200／503 | 段落表對段落向量 index（`osint-chunks`）的計數對帳。沒接 Postgres 或 OpenSearch 回 503 |
 | GET | `/api/v1/ops/cooccurrence` | viewer | 200／503 | 段落共現對帳（`CooccurrenceStats` 全部欄位，含 `merged_entity_refs`、`unmapped_ready_documents`）。沒接 Postgres 回 503 |
 | GET | `/api/v1/ops/failed-events` | viewer | 200／503 | 永久失敗事件清單（ADR-008）。`?topic=`、`?unreplayed_only=`、`?cursor=`、`?limit=`。沒接 Postgres 回 503 |
@@ -337,6 +337,8 @@ merge 行為見 `docs/developer/merge.md`。
 
 ```bash
 # 一跳鄰居。max_hops 省略 = 1。relationship_types／entity_types 是逗號分隔。
+# relationship_types 含 co_occurs_with（段落共現邊）→ 400，四個圖讀取端點都一樣
+# （ADR-016 D9-9，見 docs/developer/cooccurrence.md「讀取端排除」）。
 curl -s "http://127.0.0.1:18080/api/v1/graph/entities/$ID/neighbors?max_hops=1" \
   -H "Authorization: Bearer $TOKEN"
 
@@ -568,7 +570,7 @@ curl -s "http://127.0.0.1:18080/api/v1/entities/$ENTITY_ID/timeline?limit=20" \
 | `/api/v1/ops/queues` | viewer+ | 哪個 consumer group 落後 |
 | `/api/v1/ops/dlq` | viewer+ | 有哪些失敗的 Job（V0.1 沒有 DLQ topic） |
 | `/api/v1/ops/failed-events` | viewer+ | 有哪些**事件**永久失敗（ADR-008，跟上面的 Job 層級是兩回事） |
-| `/api/v1/ops/graph` | viewer+ | 圖投影 lag 與 rebuild 狀態 |
+| `/api/v1/ops/graph` | viewer+ | 圖投影 lag、rebuild 狀態與計數對帳 |
 | `/api/v1/ops/chunks` | viewer+ | 段落向量有沒有跟上段落表（缺幾筆、多幾筆） |
 | `/api/v1/ops/cooccurrence` | viewer+ | 段落共現有沒有跟上（就緒未對應、merge 後過時對應、孤兒對應） |
 | `/api/v1/ops/discovery` | viewer+ | AI 並發上限設定值、Candidate backlog 近似計數、最近 AI Run、今天有用量的 collection |
@@ -712,7 +714,7 @@ group 名稱讀各服務的 `consumer_group` 設定，topic 寫死。`job.dispat
 > （`[collector.backpressure]`，見 `docs/developer/collector-normalizer.md`）。
 > `/ops/queues` 仍是給人／面板看的快照。
 
-## `GET /ops/graph`（圖投影 lag／rebuild）
+## `GET /ops/graph`（圖投影 lag／rebuild／計數對帳）
 
 SPEC_V0.2 §27 Operations Center 的 graph sync／rebuild 可見性。viewer 以上。
 
@@ -741,15 +743,39 @@ curl -s http://127.0.0.1:18080/api/v1/ops/graph \
   "rebuild": {
     "projection": "osint-graph",
     "state": "completed",
-    "started_at": "2026-09-14T02:00:00Z",
-    "finished_at": "2026-09-14T02:05:00Z",
+    "started_at": "2026-12-08T02:00:00Z",
+    "finished_at": "2026-12-08T02:05:00Z",
     "scanned": 1200,
-    "written": 80,
+    "written": 280,
     "failed": 0,
-    "last_error": null
-  }
+    "last_error": null,
+    "cooccurrence": {
+      "epoch": "019b0000-0000-7000-8000-000000000000",
+      "scanned": 1806,
+      "applied": 1700,
+      "deleted": 0,
+      "skipped_merged": 106,
+      "skipped_missing": 0,
+      "failed": 0,
+      "swept": 3,
+      "sweep": "completed"
+    }
+  },
+  "counts": {
+    "entity_nodes": { "pg": 1276, "neo4j": 0, "diff": -1276 },
+    "relationship_edges": { "pg": 280, "neo4j": 0, "diff": -280, "pg_touching_merged": 0 },
+    "cooccurrence_edges": {
+      "pg": 1700, "neo4j": 0, "diff": -1700,
+      "pg_pairs_total": 1806, "pg_merged_endpoint": 106, "pg_missing_endpoint": 0
+    },
+    "in_sync": false
+  },
+  "counts_error": null
 }
 ```
+
+（數字是示意：形狀由單元測試序列化 `GraphProjectionView` 取得，值不是實測。這個例子是「rebuild 狀態 completed 但圖是空的」——
+M4-4 之前 `/ops/graph` 看不出來的情況。）
 
 - `projection` 來自 `[graph_worker].projection`（預設 `osint-graph`），
   handler 不自己猜名字。
@@ -758,6 +784,18 @@ curl -s http://127.0.0.1:18080/api/v1/ops/graph \
 - `rebuild.state` 是 `idle`／`running`／`completed`／`failed`。
   從來沒跑過 rebuild 時是 `idle`（`RebuildStatus::idle`），不是錯誤。
 - `rebuild.written` 是環境現況：這台機器跑過 Step 4／5 rebuild 之後通常不是 0。
+  `scanned`／`written`／`failed` 只算 relationship 階段。
+- `rebuild.cooccurrence`（M4-4，新增、可省略）：graph-worker `--rebuild` 共現階段的計數與 sweep 狀態
+  （`pending`／`completed`／`skipped`）。沒跑過含共現階段的 rebuild 時**沒有這個鍵**。欄位意義見 `graph-worker.md`「共現階段與 sweep」。
+- `counts`／`counts_error`（M4-4，新增欄位）：各項 `pg`（canonical 應有）、`neo4j`（實際）、`diff = neo4j − pg`。
+  `cooccurrence_edges.pg` 是兩端存在且未合併的配對數，不是 `pg_pairs_total`。兩邊各套 5 秒逾時
+  （`GRAPH_COUNTS_TIMEOUT`）；任一邊沒接上、失敗或逾時 → `counts: null`、`counts_error` 是原因（已 sanitize），**仍回 200**。
+  判讀見 `docs/operations/OPERATIONS.md`「圖投影計數對帳」。
+- 計數來源是兩個 capability：Neo4j 側 `storage_core::GraphProjectionCounts`（三個 count 走 Neo4j count store）、
+  PG 側 `storage_core::GraphSourceCounts`（`GRAPH_SOURCE_COUNTS_SQL`，postgres／sqlite 共用）。都**不在** `GraphStore` 上。
+- 測試：`ops::tests::graph_counts_view_diff_sign_and_shape`、`ops::tests::graph_counts_errors_become_reasons`（逾時、失敗、
+  未接上、sanitize）、e2e `ops_graph_counts_reconcile_pg_against_graph`（一次性 PG＋記憶體圖，驗值）、
+  `ops_graph_counts_fields_present_with_real_neo4j`（真 Neo4j，驗欄位）、`ops_graph_reports_projection_status_from_neo4j`（counts 未接 → null＋原因）。
 
 ## `GET /ops/chunks`（段落向量對帳，ADR-016 階段 5 M2）
 
@@ -1000,7 +1038,7 @@ Phase 6b 另外加了三個欄位：
 | `object_bucket` | `String` | `GET /raw/{id}?body=true` 用來把 `s3://{bucket}/{key}` 形式的 `storage_path` 還原成物件 key；沒接物件儲存時是空字串 |
 | `chunks` | `Option<SharedChunkOps>`（`ChunkOpsState`：`ChunkStore` + `OpenSearchStore` + index 名稱） | `GET /api/v1/ops/chunks` 的對帳來源。`None` 回 503（只影響這條路由）。回應型別是 `ChunkOpsView` |
 | `cooccurrence` | `Option<Arc<CooccurrenceOpsState>>`（`ChunkEntityStore`） | `GET /api/v1/ops/cooccurrence` 的來源。`None` 回 503（只影響這條路由）。回應型別是 `CooccurrenceStats` |
-| `graph_projection` | `Option<SharedGraphProjection>`（`GraphProjectionState`：`ProjectionStore` + 投影名稱） | `GET /api/v1/ops/graph` 的 lag／rebuild。`None` 回 503。回應型別是 `GraphProjectionView` |
+| `graph_projection` | `Option<SharedGraphProjection>`（`GraphProjectionState`：`ProjectionStore` + 投影名稱 + `counts: Option<GraphProjectionCounts>` + `source: Option<GraphSourceCounts>`） | `GET /api/v1/ops/graph` 的 lag／rebuild／計數。`None` 回 503；`counts`／`source` 為 `None` 只讓回應的 `counts` 為 null。回應型別是 `GraphProjectionView` |
 | `auto_approval_max_concurrent` | `usize` | `GET /ops/discovery` 回報的 AI 並發上限**設定值**。永遠有值，跟 `auto_approval` 是否為 `None` 無關 |
 
 `backends` 與 `ready` **刻意分開**：`/ready` 只檢查 API 自己非有不可的依賴

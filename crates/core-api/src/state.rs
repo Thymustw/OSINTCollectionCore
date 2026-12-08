@@ -144,6 +144,10 @@ pub type SharedGraphStore = Arc<dyn storage_core::GraphStore + Send + Sync>;
 pub struct GraphProjectionState {
     pub store: Arc<dyn storage_core::ProjectionStore + Send + Sync>,
     pub projection: String,
+    /// Neo4j 側計數（ADR-016 D9 M4-4）。`None` → `/ops/graph` 的 `counts` 為 null 並附原因，不 503。
+    pub counts: Option<Arc<dyn storage_core::GraphProjectionCounts + Send + Sync>>,
+    /// PG 側「圖上應該有多少」。`None` 同上。
+    pub source: Option<Arc<dyn storage_core::GraphSourceCounts + Send + Sync>>,
 }
 
 pub type SharedGraphProjection = Arc<GraphProjectionState>;

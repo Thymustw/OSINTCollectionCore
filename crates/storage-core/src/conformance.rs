@@ -39,11 +39,12 @@ use crate::outbox::{EventOutboxTestSupport, OutboxEvent};
 #[cfg(feature = "test-support")]
 use crate::traits::CanonicalWriteStore;
 use crate::traits::{
-    CanonicalStore, CheckpointUpdate, ConnectorRunStateUpdate, EmbeddedStore, GraphEdge, GraphNode,
-    GraphPattern, GraphQuery, GraphStore, GraphTraversalOptions, JobPurgeFilter, KeyValueStore,
-    ObjectStore, ProjectionCheckpoint, ProjectionStore, RECLAIM_ORPHAN_COLLECT_JOB_ERROR,
-    RECLAIM_ORPHAN_JOB_ERROR, RebuildState, RebuildStatus, RelationalStore, SearchDocument,
-    SearchQuery, SearchStore, StructuredSearch, TransactionalStore,
+    CO_OCCURS_WITH, CanonicalStore, CheckpointUpdate, ConnectorRunStateUpdate, EmbeddedStore,
+    GraphEdge, GraphNode, GraphPattern, GraphQuery, GraphStore, GraphTraversalOptions,
+    JobPurgeFilter, KeyValueStore, ObjectStore, ProjectionCheckpoint, ProjectionStore,
+    RECLAIM_ORPHAN_COLLECT_JOB_ERROR, RECLAIM_ORPHAN_JOB_ERROR, RebuildState, RebuildStatus,
+    RelationalStore, SearchDocument, SearchQuery, SearchStore, StructuredSearch,
+    TransactionalStore,
 };
 
 /// 從 workspace 根目錄載入 `.env`（若存在）。已設定的環境變數不被覆蓋。
@@ -5931,6 +5932,32 @@ pub async fn assert_chunk_entity_concurrent<S>(
 where
     S: RelationalStore + ChunkEntityStore + Clone + Send + Sync + 'static,
 {
+    fn replace<S: ChunkEntityStore + Send + Sync + 'static>(
+        s: S,
+        m: DocumentMapping,
+    ) -> DeltaFuture {
+        Box::pin(async move { s.replace_document_mapping(&m).await })
+    }
+    fn clear<S: ChunkEntityStore + Send + Sync + 'static>(s: S, doc: Uuid) -> DeltaFuture {
+        Box::pin(async move { s.clear_document_mapping(doc).await })
+    }
+    chunk_entity_concurrent_inner(store, writers, replace::<S>, clear::<S>).await
+}
+
+type DeltaFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<MappingDelta, StorageError>> + Send>>;
+
+/// 並發測試本體。`replace`／`clear` 決定寫入路徑：直接呼叫 store（自開交易），或
+/// 外部交易＋outbox（[`assert_chunk_entity_concurrent_in_tx`]）。兩條路徑的計數語意必須相同。
+async fn chunk_entity_concurrent_inner<S>(
+    store: &S,
+    writers: usize,
+    replace: fn(S, DocumentMapping) -> DeltaFuture,
+    clear: fn(S, Uuid) -> DeltaFuture,
+) -> Result<(), StorageError>
+where
+    S: RelationalStore + ChunkEntityStore + Clone + Send + Sync + 'static,
+{
     fn fail(message: impl Into<String>) -> StorageError {
         StorageError::Unknown {
             backend: "conformance",
@@ -5964,7 +5991,7 @@ where
         .map(|doc| {
             let s = store.clone();
             let m = cooc_mapping(*doc, Uuid::now_v7(), &[ea.id, eb.id], &[pair], 1);
-            tokio::spawn(async move { s.replace_document_mapping(&m).await })
+            tokio::spawn(replace(s, m))
         })
         .collect();
     join_all(handles).await?;
@@ -5983,7 +6010,7 @@ where
     let handles = (0..writers)
         .map(|_| {
             let (s, m) = (store.clone(), resend.clone());
-            tokio::spawn(async move { s.replace_document_mapping(&m).await })
+            tokio::spawn(replace(s, m))
         })
         .collect();
     let deltas = join_all(handles).await?;
@@ -6005,7 +6032,7 @@ where
         .iter()
         .map(|doc| {
             let (s, doc) = (store.clone(), *doc);
-            tokio::spawn(async move { s.clear_document_mapping(doc).await })
+            tokio::spawn(clear(s, doc))
         })
         .collect();
     let deltas = join_all(handles).await?;
@@ -6029,7 +6056,7 @@ where
     let handles = (0..writers)
         .map(|_| {
             let (s, m) = (store.clone(), first.clone());
-            tokio::spawn(async move { s.replace_document_mapping(&m).await })
+            tokio::spawn(replace(s, m))
         })
         .collect();
     let deltas = join_all(handles).await?;
@@ -6046,6 +6073,235 @@ where
             "同一份文件並發首次寫入：應恰一個 +1、count=1，實際 adders={adders}、count={n}"
         )));
     }
+    Ok(())
+}
+
+/// 外部交易版的並發測試（ADR-016 D9 M4-2）：每次寫入都是
+/// `begin → tx.chunk_entities().replace/clear → delta 非空才 tx.outbox().enqueue_outbox → commit`，
+/// 與 cooccurrence-worker 的路徑相同。計數語意必須與自開交易版完全一致。
+///
+/// SQLite 的重點：外部交易不能再 `BEGIN IMMEDIATE`，「先讀舊配對、後寫」在多連線下若升級寫鎖失敗
+/// 會回 SQLITE_BUSY——這支測試就是用來抓那種失敗的。
+#[cfg(feature = "test-support")]
+pub async fn assert_chunk_entity_concurrent_in_tx<S>(
+    store: &S,
+    writers: usize,
+) -> Result<(), StorageError>
+where
+    S: RelationalStore
+        + ChunkEntityStore
+        + TransactionalStore
+        + EventOutboxTestSupport
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    async fn write_in_tx<S: TransactionalStore>(
+        s: S,
+        document_id: Uuid,
+        mapping: Option<DocumentMapping>,
+    ) -> Result<MappingDelta, StorageError> {
+        let tx = s.begin().await?;
+        let result = match &mapping {
+            Some(m) => tx.chunk_entities().replace_document_mapping(m).await,
+            None => {
+                tx.chunk_entities()
+                    .clear_document_mapping(document_id)
+                    .await
+            }
+        };
+        let delta = match result {
+            Ok(delta) => delta,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        if delta != MappingDelta::default() {
+            let pairs: Vec<[Uuid; 2]> = delta
+                .changed_pairs()
+                .into_iter()
+                .map(|p| [p.a(), p.b()])
+                .collect();
+            let event = OutboxEvent::pending(
+                CONFORMANCE_COOC_TOPIC,
+                document_id.to_string(),
+                Some(document_id),
+                json!({ "document_id": document_id, "pairs": pairs }),
+                "conformance",
+            );
+            if let Err(err) = tx.outbox().enqueue_outbox(&event).await {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        }
+        tx.commit().await?;
+        Ok(delta)
+    }
+    fn replace<S: TransactionalStore + Clone + Send + Sync + 'static>(
+        s: S,
+        m: DocumentMapping,
+    ) -> DeltaFuture {
+        Box::pin(async move { write_in_tx(s, m.document_id, Some(m)).await })
+    }
+    fn clear<S: TransactionalStore + Clone + Send + Sync + 'static>(
+        s: S,
+        doc: Uuid,
+    ) -> DeltaFuture {
+        Box::pin(async move { write_in_tx(s, doc, None).await })
+    }
+    chunk_entity_concurrent_inner(store, writers, replace::<S>, clear::<S>).await
+}
+
+#[cfg(feature = "test-support")]
+const CONFORMANCE_COOC_TOPIC: &str = "osint.conformance.cooccurrence";
+
+/// 交易內寫對應＋outbox 的原子性（ADR-016 D9 M4-2）：
+/// - drop 不 commit → 對應、計數、state、outbox 列**都不存在**；
+/// - 交易未 commit 前，交易外讀不到對應與 outbox 列；
+/// - commit → 都存在，且 outbox payload 帶的就是 delta 的配對；
+/// - 交易內 clear 後明確 rollback → 計數不變。
+#[cfg(feature = "test-support")]
+pub async fn assert_chunk_entity_transactional<S>(
+    store: &S,
+    backend: &'static str,
+) -> Result<(), StorageError>
+where
+    S: RelationalStore + ChunkEntityStore + TransactionalStore + EventOutboxTestSupport,
+{
+    let fail = |message: String| StorageError::Unknown {
+        backend: "conformance",
+        message,
+    };
+    let (ea, eb) = (tx_entity("cooc-tx-a"), tx_entity("cooc-tx-b"));
+    store.put_entity(&ea).await?;
+    store.put_entity(&eb).await?;
+    let pair = EntityPair::new(ea.id, eb.id).expect("不同實體");
+    let doc = cooc_document("tx");
+    store.put_document(&doc).await?;
+    let mapping = cooc_mapping(doc.id, Uuid::now_v7(), &[ea.id, eb.id], &[pair], 1);
+    let event_for = |delta: &MappingDelta| {
+        let pairs: Vec<[Uuid; 2]> = delta
+            .changed_pairs()
+            .into_iter()
+            .map(|p| [p.a(), p.b()])
+            .collect();
+        OutboxEvent::pending(
+            CONFORMANCE_COOC_TOPIC,
+            doc.id.to_string(),
+            Some(doc.id),
+            json!({ "document_id": doc.id, "pairs": pairs }),
+            "conformance",
+        )
+    };
+
+    // --- 1. drop 不 commit：兩者都不存在 ---------------------------------
+    let dropped_id;
+    {
+        let tx = store.begin().await?;
+        let delta = tx
+            .chunk_entities()
+            .replace_document_mapping(&mapping)
+            .await?;
+        if delta.pairs_added != vec![pair] {
+            return Err(fail(format!(
+                "{backend}：交易內首次寫入應 +1 該對，實際 {delta:?}"
+            )));
+        }
+        let event = event_for(&delta);
+        dropped_id = event.id;
+        tx.outbox().enqueue_outbox(&event).await?;
+        // 交易內讀得到自己的寫入（同一條連線）。
+        if tx.chunk_entities().get_cooccurrence(pair).await?.is_none() {
+            return Err(fail(format!(
+                "{backend}：交易內讀不到剛寫的共現列——chunk_entities() 沒有接到交易連線"
+            )));
+        }
+        // 隔離性：未 commit，交易外看不到。
+        if store.get_cooccurrence(pair).await?.is_some()
+            || store.get_outbox(dropped_id).await?.is_some()
+        {
+            return Err(fail(format!(
+                "{backend}：交易尚未 commit，交易外卻讀得到共現列或 outbox 列"
+            )));
+        }
+        drop(tx);
+    }
+    if store.get_cooccurrence(pair).await?.is_some()
+        || store.get_mapping_state(doc.id).await?.is_some()
+        || !store.list_document_chunk_entities(doc.id).await?.is_empty()
+    {
+        return Err(fail(format!(
+            "{backend}：交易 drop 未 commit，對應／共現／state 卻留下來了"
+        )));
+    }
+    if store.get_outbox(dropped_id).await?.is_some() {
+        return Err(fail(format!(
+            "{backend}：交易 drop 未 commit，outbox 列卻留下來了"
+        )));
+    }
+
+    // --- 2. commit：兩者都存在 ------------------------------------------
+    let tx = store.begin().await?;
+    if !matches!(tx.store().get_entity(ea.id).await, Ok(Some(_))) {
+        return Err(fail(format!("{backend}：交易內讀不到既有實體")));
+    }
+    let delta = tx
+        .chunk_entities()
+        .replace_document_mapping(&mapping)
+        .await?;
+    let event = event_for(&delta);
+    let committed_id = event.id;
+    tx.outbox().enqueue_outbox(&event).await?;
+    tx.commit().await?;
+    let row = store
+        .get_cooccurrence(pair)
+        .await?
+        .ok_or_else(|| fail(format!("{backend}：commit 後讀不到共現列")))?;
+    if row.document_count != 1 {
+        return Err(fail(format!(
+            "{backend}：commit 後 document_count 應為 1（drop 的那次不該算），實際 {}",
+            row.document_count
+        )));
+    }
+    if store.get_mapping_state(doc.id).await?.is_none() {
+        return Err(fail(format!(
+            "{backend}：commit 後讀不到 chunk_entity_state"
+        )));
+    }
+    let outbox = store
+        .get_outbox(committed_id)
+        .await?
+        .ok_or_else(|| fail(format!("{backend}：commit 後讀不到 outbox 列")))?;
+    if outbox.payload["pairs"] != json!([[pair.a(), pair.b()]]) {
+        return Err(fail(format!(
+            "{backend}：outbox payload 的 pairs 不對：{}",
+            outbox.payload
+        )));
+    }
+
+    // --- 3. 交易內 clear 後明確 rollback：計數不動 ------------------------
+    let tx = store.begin().await?;
+    let delta = tx.chunk_entities().clear_document_mapping(doc.id).await?;
+    if delta.pairs_deleted != vec![pair] {
+        return Err(fail(format!(
+            "{backend}：交易內 clear 應刪掉該對，實際 {delta:?}"
+        )));
+    }
+    tx.rollback().await?;
+    if store
+        .get_cooccurrence(pair)
+        .await?
+        .map_or(0, |c| c.document_count)
+        != 1
+    {
+        return Err(fail(format!(
+            "{backend}：rollback 後 document_count 應維持 1"
+        )));
+    }
+
+    let _ = store.delete_outbox(committed_id).await;
     Ok(())
 }
 
@@ -6596,6 +6852,7 @@ pub async fn assert_projection_store_contract<S: ProjectionStore>(
         written: 5,
         failed: 2,
         last_error: Some("conformance 寫入的假錯誤".into()),
+        cooccurrence: None,
     };
     store.set_rebuild_status(&running).await?;
     assert_eq_debug(
@@ -6746,6 +7003,7 @@ pub async fn assert_graph_store_contract<S: GraphStore>(store: &S) -> Result<(),
             confidence: conf,
             first_seen: from,
             last_seen: to,
+            document_count: None,
         };
         store
             .upsert_edge(&edge(e_ab, a, b, "mentions", 0.9, t0, t100))
@@ -6935,6 +7193,302 @@ pub async fn assert_graph_store_contract<S: GraphStore>(store: &S) -> Result<(),
     result
 }
 
+/// 共現邊讀取端排除契約（ADR-016 D9 M4-1）。
+///
+/// 建一個只有既有型別邊的小圖，記錄所有讀取路徑的結果；再 `upsert_edge` 幾條
+/// `co_occurs_with` 邊——刻意製造**更短的路徑**與**原本不存在的鄰居**——斷言
+/// 每一個結果都與插入前**完全相同**。
+///
+/// `stored_edge` 是 adapter 自己的「不經過濾直接讀那條邊」（不在 `GraphStore`
+/// trait 上）。用它確認共現邊真的寫進去了，否則「讀不到」可能只是沒寫入，
+/// 這個測試就證明不了排除生效。
+///
+/// 另外驗證：
+/// - 共現邊的 `document_count` round-trip；既有型別讀回是 `None`
+/// - `relationship_types` 含 `co_occurs_with`（含大小寫、連字號變體）時，
+///   neighbors／relationships／shortest_path／query 都回 `ConstraintViolation`，
+///   包括 `max_hops=0`、`from == to` 這些原本會 early return 的情況
+pub async fn assert_graph_cooccurrence_excluded<S, P, Fut>(
+    store: &S,
+    stored_edge: P,
+) -> Result<(), StorageError>
+where
+    S: GraphStore,
+    P: Fn(Uuid) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<GraphEdge>, StorageError>>,
+{
+    let fail = |message: String| StorageError::Unknown {
+        backend: "conformance",
+        message,
+    };
+
+    // a ─mentions─ b ─associated_with─ c ─belongs_to─ d；x 只靠共現邊連上。
+    let a = Uuid::now_v7();
+    let b = Uuid::now_v7();
+    let c = Uuid::now_v7();
+    let d = Uuid::now_v7();
+    let x = Uuid::now_v7();
+    let cleanup = [a, b, c, d, x];
+
+    let run = async {
+        let node = |id: Uuid, ty: &str, name: &str| GraphNode {
+            entity_id: id,
+            entity_type: ty.into(),
+            display_name: name.into(),
+            attributes: json!({"k": name}),
+        };
+        let t0 = fixture_ts();
+        let t100 = t0 + chrono::Duration::seconds(100);
+        let edge = |src: Uuid, tgt: Uuid, ty: &str, dc: Option<u32>| GraphEdge {
+            relationship_id: Uuid::now_v7(),
+            source: src,
+            target: tgt,
+            relationship_type: ty.into(),
+            confidence: 0.9,
+            first_seen: t0,
+            last_seen: t100,
+            document_count: dc,
+        };
+
+        store.upsert_node(&node(a, "person", "CoA")).await?;
+        store.upsert_node(&node(b, "organization", "CoB")).await?;
+        store.upsert_node(&node(c, "domain", "co.example")).await?;
+        store.upsert_node(&node(d, "person", "CoD")).await?;
+        store.upsert_node(&node(x, "person", "CoX")).await?;
+        let base = [
+            edge(a, b, "mentions", None),
+            edge(b, c, "associated_with", None),
+            edge(c, d, "belongs_to", None),
+        ];
+        for e in &base {
+            store.upsert_edge(e).await?;
+        }
+
+        let snapshot = || async {
+            let mut out: Vec<(String, String)> = Vec::new();
+            let mut option_sets = Vec::new();
+            for hops in [1_u32, 2, 3] {
+                let mut o = GraphTraversalOptions::one_hop();
+                o.max_hops = hops;
+                option_sets.push((format!("hops={hops}"), o));
+            }
+            let mut filtered = GraphTraversalOptions::one_hop();
+            filtered.max_hops = 3;
+            filtered.relationship_types = Some(vec![
+                "mentions".into(),
+                "associated_with".into(),
+                "belongs_to".into(),
+            ]);
+            filtered.min_confidence = Some(0.5);
+            option_sets.push(("hops=3+filters".into(), filtered));
+            let mut typed = GraphTraversalOptions::one_hop();
+            typed.max_hops = 3;
+            typed.entity_types = Some(vec!["person".into()]);
+            option_sets.push(("hops=3+entity_types=person".into(), typed));
+
+            for (label, o) in &option_sets {
+                for (sname, start) in [("a", a), ("b", b), ("d", d), ("x", x)] {
+                    let n = store.neighbors(&start, o).await?;
+                    out.push((format!("neighbors({sname}) {label}"), snapshot_json(&n)));
+                    let r = store.relationships(&start, o).await?;
+                    out.push((format!("relationships({sname}) {label}"), snapshot_json(&r)));
+                }
+                for (pname, from, to) in
+                    [("a→d", a, d), ("a→c", a, c), ("a→x", a, x), ("b→d", b, d)]
+                {
+                    let p = store.shortest_path(&from, &to, o).await?;
+                    out.push((format!("shortest_path({pname}) {label}"), snapshot_json(&p)));
+                }
+                for (qname, pattern) in [
+                    ("neighbors", GraphPattern::Neighbors),
+                    ("relationships", GraphPattern::Relationships),
+                    ("shortest_path→d", GraphPattern::ShortestPath { to: d }),
+                    ("bounded_walk", GraphPattern::BoundedWalk { end: None }),
+                    (
+                        "bounded_walk→d,x",
+                        GraphPattern::BoundedWalk {
+                            end: Some(vec![d, x]),
+                        },
+                    ),
+                ] {
+                    let mut paths = store
+                        .query(&GraphQuery {
+                            starts: vec![a, b],
+                            pattern,
+                            options: o.clone(),
+                        })
+                        .await?;
+                    // 多條 path 的回傳順序不是契約（Neo4j 的 bounded walk 沒有 ORDER BY），
+                    // 用序列化字串排序後比內容。
+                    let mut encoded: Vec<String> =
+                        paths.drain(..).map(|p| snapshot_json(&p)).collect();
+                    encoded.sort();
+                    out.push((format!("query({qname}) {label}"), encoded.join("\n")));
+                }
+            }
+            Ok::<_, StorageError>(out)
+        };
+
+        let before = snapshot().await?;
+
+        // 健全性：插入前 a→d 最短是 3 跳、x 沒有任何鄰居。共現邊若沒被排除，
+        // 下面這些值一定會變，否則這個測試的圖設計就沒意義。
+        let mut o3 = GraphTraversalOptions::one_hop();
+        o3.max_hops = 3;
+        let ad = store
+            .shortest_path(&a, &d, &o3)
+            .await?
+            .ok_or_else(|| fail("插入共現邊前 a→d（3 跳）應找得到路徑".into()))?;
+        if ad.edges.len() != 3 {
+            return Err(fail(format!(
+                "插入共現邊前 a→d 應為 3 跳，實際 {} 跳",
+                ad.edges.len()
+            )));
+        }
+        if !store.neighbors(&x, &o3).await?.is_empty() {
+            return Err(fail("插入共現邊前 x 應沒有鄰居".into()));
+        }
+
+        // 共現邊：a─d、b─d（縮短路徑）、a─x、x─c（新鄰居、新路徑）。
+        let co = [
+            edge(a, d, CO_OCCURS_WITH, Some(7)),
+            edge(b, d, CO_OCCURS_WITH, Some(2)),
+            edge(a, x, CO_OCCURS_WITH, Some(1)),
+            edge(x, c, CO_OCCURS_WITH, Some(u32::MAX)),
+        ];
+        for e in &co {
+            store.upsert_edge(e).await?;
+        }
+        for e in &co {
+            let got = stored_edge(e.relationship_id).await?.ok_or_else(|| {
+                fail(format!(
+                    "共現邊 {} upsert 後在儲存層找不到。讀不到必須是排除生效，不能是沒寫入",
+                    e.relationship_id
+                ))
+            })?;
+            if got.relationship_type != CO_OCCURS_WITH || got.document_count != e.document_count {
+                return Err(fail(format!(
+                    "共現邊讀回不符：relationship_type={} document_count={:?}，預期 {} {:?}",
+                    got.relationship_type, got.document_count, CO_OCCURS_WITH, e.document_count
+                )));
+            }
+        }
+        let plain = stored_edge(base[0].relationship_id)
+            .await?
+            .ok_or_else(|| fail("既有 mentions 邊在儲存層找不到".into()))?;
+        if plain.document_count.is_some() {
+            return Err(fail(format!(
+                "既有型別的邊讀回 document_count 應為 None，實際 {:?}",
+                plain.document_count
+            )));
+        }
+
+        let after = snapshot().await?;
+        if before.len() != after.len() {
+            return Err(fail(format!(
+                "快照筆數不同：插入前 {} 插入後 {}",
+                before.len(),
+                after.len()
+            )));
+        }
+        for ((label, was), (_, now)) in before.iter().zip(after.iter()) {
+            if was != now {
+                return Err(fail(format!(
+                    "插入共現邊後 `{label}` 的結果變了（共現邊沒被排除）。\n插入前：{was}\n插入後：{now}"
+                )));
+            }
+        }
+
+        // relationship_types 指名共現邊 → ConstraintViolation，不靜默忽略。
+        let expect_cv = |what: &str, r: Result<(), StorageError>| match r {
+            Err(StorageError::ConstraintViolation { message })
+                if message.contains(CO_OCCURS_WITH) =>
+            {
+                Ok(())
+            }
+            Err(other) => Err(fail(format!(
+                "{what}：relationship_types 含共現邊應回 ConstraintViolation，實際 {other}"
+            ))),
+            Ok(()) => Err(fail(format!(
+                "{what}：relationship_types 含共現邊應回錯誤，實際成功（靜默忽略）"
+            ))),
+        };
+        for (variant, hops) in [
+            ("co_occurs_with", 1_u32),
+            ("CO_OCCURS_WITH", 2),
+            ("co-occurs-with", 1),
+            ("co_occurs_with", 0),
+        ] {
+            let mut o = GraphTraversalOptions::one_hop();
+            o.max_hops = hops;
+            o.relationship_types = Some(vec!["mentions".into(), variant.into()]);
+            let tag = format!("[{variant}, hops={hops}]");
+            expect_cv(
+                &format!("neighbors {tag}"),
+                store.neighbors(&a, &o).await.map(drop),
+            )?;
+            expect_cv(
+                &format!("relationships {tag}"),
+                store.relationships(&a, &o).await.map(drop),
+            )?;
+            expect_cv(
+                &format!("shortest_path {tag}"),
+                store.shortest_path(&a, &d, &o).await.map(drop),
+            )?;
+            expect_cv(
+                &format!("shortest_path(自己, 自己) {tag}"),
+                store.shortest_path(&a, &a, &o).await.map(drop),
+            )?;
+            for pattern in [
+                GraphPattern::Neighbors,
+                GraphPattern::Relationships,
+                GraphPattern::ShortestPath { to: d },
+                GraphPattern::BoundedWalk { end: None },
+            ] {
+                expect_cv(
+                    &format!("query({pattern:?}) {tag}"),
+                    store
+                        .query(&GraphQuery {
+                            starts: vec![a],
+                            pattern,
+                            options: o.clone(),
+                        })
+                        .await
+                        .map(drop),
+                )?;
+            }
+        }
+
+        // delete_edge 對共現邊有效，且對已不存在的邊冪等（graph-worker 歸零刪邊靠它，M4-3）。
+        for e in &co {
+            store.delete_edge(&e.relationship_id).await?;
+            if stored_edge(e.relationship_id).await?.is_some() {
+                return Err(fail(format!(
+                    "共現邊 {} delete_edge 後仍在儲存層",
+                    e.relationship_id
+                )));
+            }
+            store
+                .delete_edge(&e.relationship_id)
+                .await
+                .map_err(|err| fail(format!("刪除已不存在的共現邊應成功（冪等），實際 {err}")))?;
+        }
+
+        Ok(())
+    };
+
+    let result = run.await;
+    for id in cleanup {
+        let _ = store.delete_node(&id).await;
+    }
+    result
+}
+
+/// 快照用：把讀取結果編成穩定字串（struct 欄位順序固定），比對插入前後是否相同。
+fn snapshot_json<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_else(|err| format!("<序列化失敗：{err}>"))
+}
+
 /// KeyValueStore：get/set/del/expire。
 pub async fn assert_kv_round_trip<S: KeyValueStore>(store: &S) -> Result<(), StorageError> {
     let health = store.health().await?;
@@ -7069,6 +7623,165 @@ pub fn assert_sqlite_path_safe(path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// 共現邊 sweep 與圖計數契約（ADR-016 D9 M4-4）。`CooccurrenceEdgeStore` + `GraphProjectionCounts`。
+///
+/// **會 `wipe()` 整張圖**（計數要從已知的 0 開始）——只能對測試用／空的圖後端跑。
+///
+/// 驗證：
+/// - 計數：`:Entity`、非共現邊、共現邊三項分開數
+/// - `upsert_cooccurrence_edge` 拒絕非共現型別；覆寫 `document_count`
+/// - sweep 只刪「epoch ≠ 本次 且 寫入時間 < 門檻」的共現邊：本次 epoch 的保留、門檻之後寫入的
+///   （含 epoch = null 的事件路徑寫入）保留、非共現邊不動
+/// - 分批：`limit` 小於過時邊數時一次只刪 `limit` 條，迴圈到 < limit 為止
+pub async fn assert_cooccurrence_sweep_and_counts<S>(store: &S) -> Result<(), StorageError>
+where
+    S: GraphStore
+        + crate::graph_projection::CooccurrenceEdgeStore
+        + crate::graph_projection::GraphProjectionCounts,
+{
+    use crate::graph_projection::GraphProjectionCountsSnapshot;
+    let fail = |message: String| StorageError::Unknown {
+        backend: "conformance",
+        message,
+    };
+    store.wipe().await?;
+    let zero = store.graph_projection_counts().await?;
+    if zero != GraphProjectionCountsSnapshot::default() {
+        return Err(fail(format!("wipe 後計數應全為 0，實際 {zero:?}")));
+    }
+
+    let ids: Vec<Uuid> = (0..12).map(|_| Uuid::now_v7()).collect();
+    for (i, id) in ids.iter().enumerate() {
+        store
+            .upsert_node(&GraphNode {
+                entity_id: *id,
+                entity_type: "organization".into(),
+                display_name: format!("sweep-{i}"),
+                attributes: json!({}),
+            })
+            .await?;
+    }
+    let t0 = fixture_ts();
+    let edge = |s: usize, t: usize, ty: &str, dc: Option<u32>| GraphEdge {
+        relationship_id: Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("{}|{}|{ty}", ids[s], ids[t]).as_bytes(),
+        ),
+        source: ids[s],
+        target: ids[t],
+        relationship_type: ty.into(),
+        confidence: 0.0,
+        first_seen: t0,
+        last_seen: t0,
+        document_count: dc,
+    };
+
+    // 非共現邊 1 條（sweep 不能動它）。
+    let plain = edge(0, 1, "associated_with", None);
+    store.upsert_edge(&plain).await?;
+    // 非共現型別給 upsert_cooccurrence_edge → ConstraintViolation。
+    match store.upsert_cooccurrence_edge(&plain, None).await {
+        Err(StorageError::ConstraintViolation { .. }) => {}
+        other => {
+            return Err(fail(format!(
+                "upsert_cooccurrence_edge 收非共現型別應回 ConstraintViolation，實際 {other:?}"
+            )));
+        }
+    }
+
+    let old_epoch = Uuid::now_v7();
+    let epoch = Uuid::now_v7();
+    // 舊 epoch 5 條 + 事件路徑（null）1 條：都在門檻之前寫 → 過時。
+    let stale: Vec<GraphEdge> = (1..6)
+        .map(|i| edge(i, i + 6, CO_OCCURS_WITH, Some(1)))
+        .collect();
+    for e in &stale {
+        store.upsert_cooccurrence_edge(e, Some(old_epoch)).await?;
+    }
+    let stale_event = edge(0, 6, CO_OCCURS_WITH, Some(1));
+    store.upsert_cooccurrence_edge(&stale_event, None).await?;
+    // 本次 epoch 改寫其中一條（document_count 也要被覆寫）。
+    let rewritten = GraphEdge {
+        document_count: Some(9),
+        ..stale[0].clone()
+    };
+
+    // Neo4j timestamp() 是毫秒；隔開，確保門檻嚴格大於前面的寫入時間。
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let threshold = store.projection_clock_ms().await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    store
+        .upsert_cooccurrence_edge(&rewritten, Some(epoch))
+        .await?;
+    // 門檻之後的事件路徑寫入（epoch = null）：rebuild 期間另一個行程寫的，不能刪。
+    let fresh_event = edge(10, 11, CO_OCCURS_WITH, Some(2));
+    store.upsert_cooccurrence_edge(&fresh_event, None).await?;
+
+    let before = store.graph_projection_counts().await?;
+    let expect_before = GraphProjectionCountsSnapshot {
+        entity_nodes: 12,
+        relationship_edges: 1,
+        cooccurrence_edges: 7,
+    };
+    if before != expect_before {
+        return Err(fail(format!(
+            "sweep 前計數應為 {expect_before:?}，實際 {before:?}"
+        )));
+    }
+
+    // 過時：stale[1..5]（4 條）+ stale_event（1 條）= 5。批次 2 → 2、2、1。
+    let mut batches = Vec::new();
+    loop {
+        let n = store
+            .sweep_stale_cooccurrence_edges(epoch, threshold, 2)
+            .await?;
+        batches.push(n);
+        if n < 2 {
+            break;
+        }
+        if batches.len() > 10 {
+            return Err(fail(format!("sweep 迴圈沒有收斂：{batches:?}")));
+        }
+    }
+    if batches != vec![2, 2, 1] {
+        return Err(fail(format!(
+            "sweep 批次應為 [2, 2, 1]（limit 必須生效），實際 {batches:?}"
+        )));
+    }
+    let again = store
+        .sweep_stale_cooccurrence_edges(epoch, threshold, 2)
+        .await?;
+    if again != 0 {
+        return Err(fail(format!("已 sweep 完再跑一次應刪 0 條，實際 {again}")));
+    }
+
+    let after = store.graph_projection_counts().await?;
+    let expect_after = GraphProjectionCountsSnapshot {
+        entity_nodes: 12,
+        relationship_edges: 1,
+        cooccurrence_edges: 2,
+    };
+    if after != expect_after {
+        return Err(fail(format!(
+            "sweep 後計數應為 {expect_after:?}（本次 epoch 1 條 + 門檻後事件寫入 1 條），實際 {after:?}"
+        )));
+    }
+    // 留下的是哪兩條：透過讀取端看不到共現邊，用 delete 前後計數驗——刪 rewritten 應剩 1。
+    store.delete_edge(&rewritten.relationship_id).await?;
+    let one = store.graph_projection_counts().await?.cooccurrence_edges;
+    store.delete_edge(&fresh_event.relationship_id).await?;
+    let none = store.graph_projection_counts().await?.cooccurrence_edges;
+    if (one, none) != (1, 0) {
+        return Err(fail(format!(
+            "留下的應恰好是本次 epoch 那條與門檻後事件那條：依序刪掉後計數應為 (1, 0)，實際 ({one}, {none})"
+        )));
+    }
+
+    store.wipe().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7147,5 +7860,13 @@ mod tests {
     async fn mock_graph_store_satisfies_contract() {
         let g = crate::mock::MockGraphStore::new();
         assert_graph_store_contract(&g).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mock_graph_store_excludes_cooccurrence_edges() {
+        let g = crate::mock::MockGraphStore::new();
+        assert_graph_cooccurrence_excluded(&g, |rid| std::future::ready(Ok(g.stored_edge(&rid))))
+            .await
+            .unwrap();
     }
 }

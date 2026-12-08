@@ -18,8 +18,14 @@
 //! - 動態 label：Neo4j 5.26 支援 `n:$($label)`／`SET n:$($label)`／`REMOVE n:$($old)`
 //!   （與關聯型別 `$($relType)` 同一組擴充）。本機 Community 無 APOC，不走
 //!   `apoc.create.addLabels`。label 字串經過 [`sanitize_label`] 才進 query。
-//! - relationship unique constraint 只對 [`KNOWN_RELATIONSHIP_TYPES`] 17 種建；
-//!   執行期未知型別靠 `MERGE (s)-[r:$($relType)]->(t)` 保證同一對同一型別只有一條。
+//! - relationship unique constraint 對 [`KNOWN_RELATIONSHIP_TYPES`] 17 種與
+//!   `CO_OCCURS_WITH`（段落共現邊）建；執行期未知型別靠
+//!   `MERGE (s)-[r:$($relType)]->(t)` 保證同一對同一型別只有一條。
+//! - **共現邊讀取端排除**（ADR-016 D9 M4-1）：所有走邊的讀取 Cypher 都經過
+//!   [`EdgeFilters::where_all_rels`]，永遠帶 `type(r) <> 'CO_OCCURS_WITH'`。
+//!   不能寫成 `[:!CO_OCCURS_WITH*1..N]`——Neo4j 5.26 拒絕變長 pattern 用
+//!   type expression（實測）。`relationship_types` 指名共現邊回
+//!   `ConstraintViolation`（D9-9：公開 API 暫不開放）。
 //!
 //! # ProjectionStore
 //!
@@ -37,9 +43,12 @@ use core_model::{EntityId, RelationshipId};
 use neo4rs::{Graph, Node, Path, Relation, Row, query};
 use serde_json::Value;
 use storage_core::{
-    CapabilityDescriptor, GraphEdge, GraphNode, GraphPath, GraphPattern, GraphQuery, GraphStore,
+    CO_OCCURS_WITH_GRAPH_TYPE, CapabilityDescriptor, CooccurrenceEdgeStore,
+    CooccurrenceRebuildStatus, GraphEdge, GraphNode, GraphPath, GraphPattern,
+    GraphProjectionCounts, GraphProjectionCountsSnapshot, GraphQuery, GraphStore,
     GraphTraversalOptions, HealthProvider, ProjectionCheckpoint, ProjectionLag, ProjectionStore,
-    RebuildState, RebuildStatus, StorageAdapter, StorageError, StorageHealth,
+    RebuildState, RebuildStatus, StorageAdapter, StorageError, StorageHealth, clamp_sweep_batch,
+    is_cooccurrence_relationship_type, reject_cooccurrence_filter,
 };
 use uuid::Uuid;
 
@@ -97,8 +106,8 @@ impl Neo4jStore {
         Ok(store)
     }
 
-    /// `CREATE CONSTRAINT IF NOT EXISTS`：`:Entity.entity_id` 與 17 種已知
-    /// 關聯型別的 `relationship_id` uniqueness。重複呼叫安全。
+    /// `CREATE CONSTRAINT IF NOT EXISTS`：`:Entity.entity_id`、17 種已知
+    /// 關聯型別與 `CO_OCCURS_WITH` 的 `relationship_id` uniqueness。重複呼叫安全。
     pub async fn ensure_constraints(&self) -> Result<(), StorageError> {
         self.run(
             "CREATE CONSTRAINT entity_id_unique IF NOT EXISTS \
@@ -127,8 +136,10 @@ impl Neo4jStore {
             Mitigates,
         ]
         .map(relationship_type_cypher_name);
-        for rel in known {
-            // constraint 名稱含型別，避免 17 條撞名。
+        // 共現邊不在 core_model::RelationshipType（它不是 canonical relationship），
+        // 另外補上。
+        for rel in known.into_iter().chain([CO_OCCURS_WITH_GRAPH_TYPE]) {
+            // constraint 名稱含型別，避免 18 條撞名。
             let cypher = format!(
                 "CREATE CONSTRAINT rel_id_unique_{rel} IF NOT EXISTS \
                  FOR ()-[r:{rel}]-() REQUIRE r.relationship_id IS UNIQUE"
@@ -154,6 +165,45 @@ impl Neo4jStore {
             rows.push(row);
         }
         Ok(rows)
+    }
+
+    /// **測試用**：依 `relationship_id` 直接讀那條邊，**不經**共現邊排除。
+    ///
+    /// conformance 用它確認共現邊真的寫進 Neo4j（排除是讀取端的事，不是沒寫入）。
+    /// 不在 `GraphStore` trait 上，core-api 拿不到——D9-9 裁決公開 API 暫不開放
+    /// 共現邊，這不是給生產讀取用的後門。
+    #[doc(hidden)]
+    pub async fn stored_edge(
+        &self,
+        relationship_id: &RelationshipId,
+    ) -> Result<Option<GraphEdge>, StorageError> {
+        let row = self
+            .execute_one(
+                query("MATCH (a:Entity)-[r {relationship_id: $rid}]->(b:Entity) RETURN r, a, b")
+                    .param("rid", relationship_id.to_string()),
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let rel: Relation = row
+            .get("r")
+            .map_err(|err| StorageError::CorruptionSuspected {
+                message: format!("stored_edge 解 Relation 失敗：{err}"),
+            })?;
+        let a: Node = row
+            .get("a")
+            .map_err(|err| StorageError::CorruptionSuspected {
+                message: format!("stored_edge 解 startNode 失敗：{err}"),
+            })?;
+        let b: Node = row
+            .get("b")
+            .map_err(|err| StorageError::CorruptionSuspected {
+                message: format!("stored_edge 解 endNode 失敗：{err}"),
+            })?;
+        let source = node_from_bolt(&a)?.entity_id;
+        let target = node_from_bolt(&b)?.entity_id;
+        edge_from_relation(&rel, source, target).map(Some)
     }
 
     /// 測試結尾清掉這次建立的節點與邊。不刪 constraint、不刪 `:ProjectionState`。
@@ -222,6 +272,7 @@ fn edge_from_relation(
         rel.get::<f64>("confidence").ok(),
         rel.get::<String>("first_seen").ok(),
         rel.get::<String>("last_seen").ok(),
+        rel.get::<i64>("document_count").ok(),
         source,
         target,
     )
@@ -239,6 +290,7 @@ fn edge_from_unbounded(
         rel.get::<f64>("confidence").ok(),
         rel.get::<String>("first_seen").ok(),
         rel.get::<String>("last_seen").ok(),
+        rel.get::<i64>("document_count").ok(),
         source,
         target,
     )
@@ -252,6 +304,7 @@ fn edge_from_props(
     confidence: Option<f64>,
     first_seen: Option<String>,
     last_seen: Option<String>,
+    document_count: Option<i64>,
     source: Uuid,
     target: Uuid,
 ) -> Result<GraphEdge, StorageError> {
@@ -268,6 +321,17 @@ fn edge_from_props(
         .to_ascii_lowercase();
     let first_seen = parse_rfc3339(&first_seen.unwrap_or_default(), "first_seen")?;
     let last_seen = parse_rfc3339(&last_seen.unwrap_or_default(), "last_seen")?;
+    // 只有共現邊帶這個屬性；缺了是 None（其他型別的正常狀態）。
+    let document_count = document_count
+        .map(|raw| {
+            u32::try_from(raw).map_err(|_| StorageError::CorruptionSuspected {
+                message: format!(
+                    "邊 {relationship_id} 的 document_count={raw} 不在 u32 範圍。\
+                     請檢查共現邊寫入端"
+                ),
+            })
+        })
+        .transpose()?;
     Ok(GraphEdge {
         relationship_id,
         source,
@@ -276,6 +340,7 @@ fn edge_from_props(
         confidence: confidence.unwrap_or(0.0),
         first_seen,
         last_seen,
+        document_count,
     })
 }
 
@@ -324,6 +389,8 @@ struct EdgeFilters {
 
 impl EdgeFilters {
     fn from_options(options: &GraphTraversalOptions) -> Result<Self, StorageError> {
+        // 防呆：core-api 已先回 400，這裡再擋一次給其他呼叫端（resolver、discovery）。
+        reject_cooccurrence_filter(options)?;
         let rel_types = match &options.relationship_types {
             None => None,
             Some(types) => {
@@ -364,9 +431,11 @@ impl EdgeFilters {
         q
     }
 
-    /// `WHERE ALL(r IN relationships(path) WHERE ...)` 片段。
+    /// `WHERE ALL(r IN relationships(path) WHERE ...)` 片段。**永遠非空**：
+    /// 至少帶共現邊排除（ADR-016 D9 M4-1），所以每條走邊的讀取 Cypher 都
+    /// 必須掛上它，不能再有「沒過濾就省略 WHERE」的分支。
     fn where_all_rels(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts: Vec<String> = vec![format!("type(r) <> '{CO_OCCURS_WITH_GRAPH_TYPE}'")];
         if self.rel_types.is_some() {
             parts.push("type(r) IN $relTypes".into());
         }
@@ -376,14 +445,10 @@ impl EdgeFilters {
         if self.time_from.is_some() {
             parts.push("r.first_seen <= $timeTo AND r.last_seen >= $timeFrom".into());
         }
-        if parts.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " WHERE ALL(r IN relationships(path) WHERE {})",
-                parts.join(" AND ")
-            )
-        }
+        format!(
+            " WHERE ALL(r IN relationships(path) WHERE {})",
+            parts.join(" AND ")
+        )
     }
 
     fn bind_filters(&self, mut q: neo4rs::Query) -> neo4rs::Query {
@@ -499,8 +564,10 @@ impl GraphStore for Neo4jStore {
             "MATCH (s:Entity {entity_id: $src}), (t:Entity {entity_id: $tgt}) \
              MERGE (s)-[r:$($relType)]->(t) \
              ON CREATE SET r.relationship_id = $rid, r.relationship_type = $rtype, \
-                           r.confidence = $c, r.first_seen = $fs, r.last_seen = $ls \
-             ON MATCH SET r.confidence = $c, r.last_seen = $ls, r.relationship_type = $rtype \
+                           r.confidence = $c, r.first_seen = $fs, r.last_seen = $ls, \
+                           r.document_count = $dc \
+             ON MATCH SET r.confidence = $c, r.last_seen = $ls, r.relationship_type = $rtype, \
+                          r.document_count = $dc \
              RETURN r",
         )
         .param("src", edge.source.to_string())
@@ -510,7 +577,9 @@ impl GraphStore for Neo4jStore {
         .param("rtype", edge.relationship_type.clone())
         .param("c", edge.confidence)
         .param("fs", rfc3339(edge.first_seen))
-        .param("ls", rfc3339(edge.last_seen));
+        .param("ls", rfc3339(edge.last_seen))
+        // None → Cypher null → 屬性不存在（SET 成 null 等同移除）。
+        .param("dc", edge.document_count.map(i64::from));
         let row = self.execute_one(q).await?;
         if row.is_none() {
             return Err(StorageError::NotFound {
@@ -548,12 +617,14 @@ impl GraphStore for Neo4jStore {
         entity_id: &EntityId,
         options: &GraphTraversalOptions,
     ) -> Result<Vec<GraphNode>, StorageError> {
+        // 參數驗證在 hops==0 的 early return 之前，同一個非法參數才不會時錯時不錯。
+        let filters = EdgeFilters::from_options(options)?;
         let hops = clamp_hops(options.max_hops)?;
         if hops == 0 {
             return Ok(Vec::new());
         }
-        let filters = EdgeFilters::from_options(options)?;
         let pattern = EdgeFilters::hop_pattern(hops);
+        // 永遠非空（含共現邊排除），見 EdgeFilters::where_all_rels。
         let extra = filters.where_all_rels();
         let type_filter = entity_type_where(options, "n");
         let cypher = format!(
@@ -565,20 +636,6 @@ impl GraphStore for Neo4jStore {
              RETURN n \
              ORDER BY n.entity_id"
         );
-        // WHERE ALL 前面可能是空字串，Cypher 需要 WHERE 或什麼都沒有。
-        // extra 已含前導 WHERE ALL...；若空則 MATCH 後直接 WITH。
-        let cypher = if extra.is_empty() {
-            format!(
-                "MATCH (s:Entity {{entity_id: $id}}) \
-                 MATCH path = (s)-{pattern}-(n:Entity) \
-                 WITH DISTINCT n \
-                 WHERE n.entity_id <> $id {type_filter} \
-                 RETURN n \
-                 ORDER BY n.entity_id"
-            )
-        } else {
-            cypher
-        };
         let mut q = query(&cypher).param("id", entity_id.to_string());
         q = filters.bind_filters(q);
         q = bind_entity_types(options, q);
@@ -600,11 +657,11 @@ impl GraphStore for Neo4jStore {
         entity_id: &EntityId,
         options: &GraphTraversalOptions,
     ) -> Result<Vec<GraphEdge>, StorageError> {
+        let filters = EdgeFilters::from_options(options)?;
         let hops = clamp_hops(options.max_hops)?;
         if hops == 0 {
             return Ok(Vec::new());
         }
-        let filters = EdgeFilters::from_options(options)?;
         let pattern = EdgeFilters::hop_pattern(hops);
         let extra = filters.where_all_rels();
         let type_filter = entity_type_where(options, "other");
@@ -612,32 +669,20 @@ impl GraphStore for Neo4jStore {
         // 對一跳就是鄰居，對多跳則是路徑上非 start 的任一端（與 mock 的
         // other_end_type_matches 對一跳一致；多跳時 mock 是「兩端任一符合」，
         // 這裡用「路徑上出現過符合的節點」近似，conformance 只驗一跳過濾）。
-        let cypher = if extra.is_empty() {
-            format!(
-                "MATCH (s:Entity {{entity_id: $id}}) \
-                 MATCH path = (s)-{pattern}-(other:Entity) \
-                 WITH s, relationships(path) AS rels, nodes(path) AS ns \
-                 UNWIND rels AS r \
-                 WITH DISTINCT r, startNode(r) AS a, endNode(r) AS b, s \
-                 WITH r, a, b, CASE WHEN a.entity_id = s.entity_id THEN b ELSE a END AS other \
-                 WHERE true {type_filter} \
-                 RETURN r, a, b \
-                 ORDER BY r.relationship_id"
-            )
-        } else {
-            format!(
-                "MATCH (s:Entity {{entity_id: $id}}) \
-                 MATCH path = (s)-{pattern}-(other:Entity) \
-                 {extra} \
-                 WITH s, relationships(path) AS rels \
-                 UNWIND rels AS r \
-                 WITH DISTINCT r, startNode(r) AS a, endNode(r) AS b, s \
-                 WITH r, a, b, CASE WHEN a.entity_id = s.entity_id THEN b ELSE a END AS other \
-                 WHERE true {type_filter} \
-                 RETURN r, a, b \
-                 ORDER BY r.relationship_id"
-            )
-        };
+        // extra 永遠非空（含共現邊排除）；UNWIND 的 rels 只來自通過 WHERE ALL 的路徑，
+        // 所以共現邊不會被展開出來。
+        let cypher = format!(
+            "MATCH (s:Entity {{entity_id: $id}}) \
+             MATCH path = (s)-{pattern}-(other:Entity) \
+             {extra} \
+             WITH s, relationships(path) AS rels \
+             UNWIND rels AS r \
+             WITH DISTINCT r, startNode(r) AS a, endNode(r) AS b, s \
+             WITH r, a, b, CASE WHEN a.entity_id = s.entity_id THEN b ELSE a END AS other \
+             WHERE true {type_filter} \
+             RETURN r, a, b \
+             ORDER BY r.relationship_id"
+        );
         let mut q = query(&cypher).param("id", entity_id.to_string());
         q = filters.bind_filters(q);
         q = bind_entity_types(options, q);
@@ -672,6 +717,8 @@ impl GraphStore for Neo4jStore {
         to: &EntityId,
         options: &GraphTraversalOptions,
     ) -> Result<Option<GraphPath>, StorageError> {
+        // 在 from==to／hops==0 的 early return 之前驗證參數。
+        let filters = EdgeFilters::from_options(options)?;
         let hops = clamp_hops(options.max_hops)?;
         if from == to {
             // 自己到自己：不走邊。節點不存在則 None。
@@ -699,7 +746,6 @@ impl GraphStore for Neo4jStore {
         if hops == 0 {
             return Ok(None);
         }
-        let filters = EdgeFilters::from_options(options)?;
         let extra = filters.where_all_rels();
         let type_filter = match &options.entity_types {
             None => String::new(),
@@ -708,7 +754,9 @@ impl GraphStore for Neo4jStore {
                 " WHERE endNode.entity_type IN $entityTypes".into()
             }
         };
-        // shortestPath 的 pattern 用 `[*1..N]` + WHERE ALL（含關係型別）。
+        // shortestPath 的 pattern 用 `[*1..N]` + WHERE ALL（含關係型別與共現邊排除）。
+        // WHERE ALL 緊接在 shortestPath 的 MATCH 後面，Neo4j 會在搜尋時套用，
+        // 所以共現邊造成的較短路徑不會被選中（conformance 有驗）。
         // 變長 `$any()` 在 Neo4j 5.26 不過濾型別，見 EdgeFilters::hop_pattern。
         let cypher = format!(
             "MATCH (a:Entity {{entity_id: $from}}), (b:Entity {{entity_id: $to}}) \
@@ -718,7 +766,7 @@ impl GraphStore for Neo4jStore {
              {type_filter} \
              RETURN path"
         );
-        // 上面 type_filter 在 extra 為空且 entity_types 為 None 時是空的 WITH...RETURN，
+        // entity_types 為 None 時 type_filter 是空字串，
         // `WITH path, nodes(path)[-1] AS endNode RETURN path` 仍合法。
         let mut q = query(&cypher)
             .param("from", from.to_string())
@@ -749,6 +797,7 @@ impl GraphStore for Neo4jStore {
                     .into(),
             });
         }
+        reject_cooccurrence_filter(&query_req.options)?;
         clamp_hops(query_req.options.max_hops)?;
         let mut paths = Vec::new();
         match &query_req.pattern {
@@ -829,11 +878,11 @@ impl Neo4jStore {
         end: Option<&[Uuid]>,
         options: &GraphTraversalOptions,
     ) -> Result<Vec<GraphPath>, StorageError> {
+        let filters = EdgeFilters::from_options(options)?;
         let hops = clamp_hops(options.max_hops)?;
         if hops == 0 {
             return Ok(Vec::new());
         }
-        let filters = EdgeFilters::from_options(options)?;
         let extra = filters.where_all_rels();
         let type_filter = entity_type_where(options, "endNode");
         let end_filter = if end.is_some() {
@@ -841,25 +890,16 @@ impl Neo4jStore {
         } else {
             ""
         };
-        let cypher = if extra.is_empty() {
-            format!(
-                "MATCH (s:Entity {{entity_id: $id}}) \
-                 MATCH path = (s)-[*1..{hops}]-(endNode:Entity) \
-                 WHERE length(path) >= 1 {type_filter}{end_filter} \
-                 RETURN path \
-                 LIMIT 256"
-            )
-        } else {
-            format!(
-                "MATCH (s:Entity {{entity_id: $id}}) \
-                 MATCH path = (s)-[*1..{hops}]-(endNode:Entity) \
-                 {extra} \
-                 WITH path, nodes(path)[-1] AS endNode \
-                 WHERE length(path) >= 1 {type_filter}{end_filter} \
-                 RETURN path \
-                 LIMIT 256"
-            )
-        };
+        // extra 永遠非空（含共現邊排除），見 EdgeFilters::where_all_rels。
+        let cypher = format!(
+            "MATCH (s:Entity {{entity_id: $id}}) \
+             MATCH path = (s)-[*1..{hops}]-(endNode:Entity) \
+             {extra} \
+             WITH path, nodes(path)[-1] AS endNode \
+             WHERE length(path) >= 1 {type_filter}{end_filter} \
+             RETURN path \
+             LIMIT 256"
+        );
         let mut q = query(&cypher).param("id", start.to_string());
         q = filters.bind_filters(q);
         q = bind_entity_types(options, q);
@@ -1014,6 +1054,21 @@ impl ProjectionStore for Neo4jStore {
                 .get::<String>("rebuild_last_error")
                 .ok()
                 .filter(|s| !s.is_empty()),
+            cooccurrence: node
+                .get::<String>("rebuild_cooccurrence_json")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    serde_json::from_str::<CooccurrenceRebuildStatus>(&raw).map_err(|err| {
+                        StorageError::CorruptionSuspected {
+                            message: format!(
+                                "投影 `{projection}` 的 rebuild_cooccurrence_json 解不開：{err}。\
+                                 請檢查 :ProjectionState 那一列"
+                            ),
+                        }
+                    })
+                })
+                .transpose()?,
         })
     }
 
@@ -1032,7 +1087,8 @@ impl ProjectionStore for Neo4jStore {
                          s.rebuild_scanned = $scanned, \
                          s.rebuild_written = $written, \
                          s.rebuild_failed = $failed, \
-                         s.rebuild_last_error = $err",
+                         s.rebuild_last_error = $err, \
+                         s.rebuild_cooccurrence_json = $cooc",
                 )
                 .param("name", status.projection.clone())
                 .param("state", state)
@@ -1054,6 +1110,15 @@ impl ProjectionStore for Neo4jStore {
                         .as_deref()
                         .map(StorageError::sanitize)
                         .unwrap_or_default(),
+                )
+                // 空字串 = 沒有共現階段（讀回 None）。JSON 字串理由同 attributes_json。
+                .param(
+                    "cooc",
+                    status
+                        .cooccurrence
+                        .as_ref()
+                        .and_then(|c| serde_json::to_string(c).ok())
+                        .unwrap_or_default(),
                 ),
             )
             .await
@@ -1068,5 +1133,125 @@ impl ProjectionStore for Neo4jStore {
             )
             .await
             .map_err(map_neo)
+    }
+}
+
+/// 共現邊寫入與 sweep（ADR-016 D9 M4-4）。sweep 判準見 `storage_core::graph_projection` 模組說明。
+#[async_trait]
+impl CooccurrenceEdgeStore for Neo4jStore {
+    async fn upsert_cooccurrence_edge(
+        &self,
+        edge: &GraphEdge,
+        rebuild_epoch: Option<Uuid>,
+    ) -> Result<(), StorageError> {
+        if !is_cooccurrence_relationship_type(&edge.relationship_type) {
+            return Err(StorageError::ConstraintViolation {
+                message: format!(
+                    "upsert_cooccurrence_edge 只收 co_occurs_with，收到 `{}`。\
+                     其他型別請走 GraphStore::upsert_edge",
+                    edge.relationship_type
+                ),
+            });
+        }
+        if edge.source == edge.target {
+            return Err(StorageError::ConstraintViolation {
+                message:
+                    "共現邊的 source 與 target 不能是同一個節點（自環配對建不出來，請檢查寫入端）"
+                        .into(),
+            });
+        }
+        // 內容欄位一律覆寫（含 first_seen：cooccurrence-worker --rebuild 後 PG 的 first_seen 會變）。
+        // projected_at_ms 取伺服器 timestamp()：CLI rebuild 與常駐 consumer 比的是同一個時鐘。
+        let q = query(
+            "MATCH (s:Entity {entity_id: $src}), (t:Entity {entity_id: $tgt}) \
+             MERGE (s)-[r:CO_OCCURS_WITH]->(t) \
+             SET r.relationship_id = $rid, r.relationship_type = $rtype, \
+                 r.confidence = $c, r.first_seen = $fs, r.last_seen = $ls, \
+                 r.document_count = $dc, r.rebuild_epoch = $epoch, \
+                 r.projected_at_ms = timestamp() \
+             RETURN r",
+        )
+        .param("src", edge.source.to_string())
+        .param("tgt", edge.target.to_string())
+        .param("rid", edge.relationship_id.to_string())
+        .param("rtype", edge.relationship_type.clone())
+        .param("c", edge.confidence)
+        .param("fs", rfc3339(edge.first_seen))
+        .param("ls", rfc3339(edge.last_seen))
+        .param("dc", edge.document_count.map(i64::from))
+        // None → null → 屬性移除（事件路徑寫入）。
+        .param("epoch", rebuild_epoch.map(|e| e.to_string()));
+        if self.execute_one(q).await?.is_none() {
+            return Err(StorageError::NotFound {
+                message: format!(
+                    "upsert_cooccurrence_edge 找不到端點節點（source={} target={}）。請先 upsert_node",
+                    edge.source, edge.target
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    async fn projection_clock_ms(&self) -> Result<i64, StorageError> {
+        let row = self
+            .execute_one(query("RETURN timestamp() AS now"))
+            .await?
+            .ok_or_else(|| StorageError::Unknown {
+                backend: BACKEND,
+                message: "RETURN timestamp() 沒有回列".into(),
+            })?;
+        row.get::<i64>("now")
+            .map_err(|err| StorageError::CorruptionSuspected {
+                message: format!("timestamp() 不是整數：{err}"),
+            })
+    }
+
+    async fn sweep_stale_cooccurrence_edges(
+        &self,
+        epoch: Uuid,
+        written_before_ms: i64,
+        limit: u32,
+    ) -> Result<u64, StorageError> {
+        let limit = clamp_sweep_batch(limit);
+        let row = self
+            .execute_one(
+                query(
+                    "MATCH ()-[r:CO_OCCURS_WITH]->() \
+                     WHERE (r.rebuild_epoch IS NULL OR r.rebuild_epoch <> $epoch) \
+                       AND coalesce(r.projected_at_ms, 0) < $before \
+                     WITH r LIMIT $limit \
+                     DELETE r \
+                     RETURN count(*) AS n",
+                )
+                .param("epoch", epoch.to_string())
+                .param("before", written_before_ms)
+                .param("limit", i64::from(limit)),
+            )
+            .await?;
+        let n: i64 = row.and_then(|r| r.get("n").ok()).unwrap_or(0);
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+}
+
+/// `/ops/graph` 計數。三個 count 都是 Neo4j count store 可直接回答的形狀
+/// （`MATCH (n:Label)`、`MATCH ()-[r]->()`、`MATCH ()-[r:TYPE]->()`），不掃圖。
+#[async_trait]
+impl GraphProjectionCounts for Neo4jStore {
+    async fn graph_projection_counts(&self) -> Result<GraphProjectionCountsSnapshot, StorageError> {
+        let count = |cypher: &'static str| async move {
+            let row = self.execute_one(query(cypher)).await?;
+            let n: i64 = row.and_then(|r| r.get("n").ok()).unwrap_or(0);
+            Ok::<u64, StorageError>(u64::try_from(n).unwrap_or(0))
+        };
+        let entity_nodes = count("MATCH (n:Entity) RETURN count(n) AS n").await?;
+        let all_edges = count("MATCH ()-[r]->() RETURN count(r) AS n").await?;
+        let cooccurrence_edges =
+            count("MATCH ()-[r:CO_OCCURS_WITH]->() RETURN count(r) AS n").await?;
+        Ok(GraphProjectionCountsSnapshot {
+            entity_nodes,
+            // :ProjectionState 沒有邊，全部邊都在 :Entity 之間。
+            relationship_edges: all_edges.saturating_sub(cooccurrence_edges),
+            cooccurrence_edges,
+        })
     }
 }

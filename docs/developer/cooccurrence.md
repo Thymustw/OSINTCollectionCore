@@ -9,7 +9,7 @@
 | M1 | migration 0022、`ChunkEntityStore`（storage-core）＋ PG／SQLite adapter、conformance | 見 `storage-adapters.md` |
 | M2 | `crates/cooccurrence`：對應與配對規則（純計算） | **完成**（本文） |
 | M3 | `crates/cooccurrence-worker`（訂 `entity.extracted`／`document.chunked`）、`--rebuild`、`GET /api/v1/ops/cooccurrence` | **完成**（本文 M3 一節）；不訂 `entity.merged`，理由見下 |
-| M4 | 投影到 Neo4j、Discovery 排除共現邊 | 未開始 |
+| M4 | 投影到 Neo4j、Discovery 排除共現邊 | **M4-1 完成**（讀取端排除＋`GraphEdge.document_count`，本文「讀取端排除」一節）；**M4-2 完成**（`cooccurrence.changed` 契約＋與對應同一交易寫 outbox，本文「`cooccurrence.changed`」一節）；**M4-3 完成**（graph-worker 消費 `cooccurrence.changed` 寫／刪邊，本文「圖投影」一節）；**M4-4 完成**（graph-worker `--rebuild` 共現階段＋過時共現邊 sweep、`/ops/graph` 計數對帳，見 `graph-worker.md`「共現階段與 sweep」）；**M4-5 完成**（開發 DB 回填與驗收，本文「M4 驗收」一節） |
 | M5 | 組織名單比對（Wikidata 子集＋ATT&CK＋台灣機關名錄＋自建別名） | 未開始 |
 | M6 | 解除抽取 256 KB 上限（分窗抽取） | 未開始 |
 
@@ -65,7 +65,7 @@
 - 冪等不靠 provenance claim：`replace_document_mapping` 是 diff-replace，同一份輸入重送 delta 全空（e2e 有驗）。
 - 循序處理、單一 consumer、不 spawn（同 chunk-worker，CLAUDE.md §6）。
   處理失敗寫 `failed_events` 後照常 commit（ADR-008），交易回滾、沒寫入；重送或 `--rebuild` 會再試。
-- **不發事件**。`MapOutcome::Mapped` 帶 `MappingDelta` 回傳，M4 再接 `cooccurrence.changed`。
+- **寫對應與 `cooccurrence.changed` outbox 同一交易**（M4-2），見下方「`cooccurrence.changed`」一節。
 
 ### 為什麼不訂 `entity.merged`
 
@@ -83,8 +83,10 @@
 ### `--rebuild`
 
 `list_chunked_document_ids` keyset 分頁（`[cooccurrence_worker].rebuild_page_size`，預設 200），逐份做與事件相同的流程。
-不就緒的跳過並計 `waiting`；單份失敗只計數、記 error，不中斷；每份之間檢查 SIGTERM。不發事件。
-結束印摘要：掃過／處理／等待／失敗／新增配對／刪除配對；有失敗時 exit 1。
+不就緒的跳過並計 `waiting`；單份失敗只計數、記 error，不中斷；每份之間檢查 SIGTERM。
+**會寫 `cooccurrence.changed` outbox**（與事件模式同一路徑）：rebuild 改了計數的配對，圖投影也要跟上；
+結果沒變的文件 delta 為空、不寫。
+結束印摘要：掃過／處理／等待／失敗／新增配對／刪除配對／寫入 `cooccurrence.changed` 則數；有失敗時 exit 1。
 
 什麼時候跑：`merged_entity_refs` > 0；`unmapped_ready_documents` > 0 且 worker 已追上 lag；
 `MAPPER_VERSION` 或 `max_entities_per_chunk` 改了之後；**段落重切之後**（段落 id 全換，舊對應全部過時）。
@@ -102,6 +104,58 @@
 | 每一對的 `document_count` ≠ 實際貢獻文件數的列數 | **0** |
 | 對同一批段落乾跑（純函式、不經資料庫）vs 正式回填 | chunk_entities 6,072＝6,072、相異配對 1,806＝1,806、`≥2` 份 107＝107 |
 | orphan／merged_entity_refs／unmapped_ready | 0／0／0 |
+
+### `cooccurrence.changed`（M4-2，2026-12-08）
+
+owner 裁決 D9-8：走 outbox、與對應寫入同一交易。`map_inner` 的寫入步驟：
+
+```text
+store.begin()
+ → tx.chunk_entities().replace_document_mapping(mapping)   → MappingDelta
+ → CooccurrenceChanged::split(document_id, delta.changed_pairs())  → 0..N 則（每則 ≤ 500 對）
+ → 每則 tx.outbox().enqueue_outbox(..)                      topic cooccurrence.changed、key/correlation = document_id
+ → tx.commit()
+```
+
+任一步失敗 → 明確 `rollback`、回錯，事件模式走既有 failed_events 流程（ADR-008）。所以不會有「計數改了但
+沒通知投影」或「通知了但計數沒改」。delta 為空（重送、rebuild 結果相同）**不寫 outbox**。
+`changed_pairs()` = `pairs_added ∪ pairs_removed`（歸零刪除的配對一定在 `pairs_removed` 裡），consumer
+回 PG 讀當下的 `document_count`，讀不到就是已歸零。payload 與 partition key 理由見 `docs/developer/events.md`。
+
+消費者是 `osint-graph-worker`（M4-3，見下方「圖投影」）。`/ops/queues` 有 graph-worker × `cooccurrence.changed` 一列。
+
+首次部署後若要讓圖補上既有共現，跑 cooccurrence-worker `--rebuild` **不會**重發（結果沒變、delta 空）；要跑
+`osint-graph-worker --rebuild`（M4-4 共現階段，從 `list_cooccurrences` 分頁讀），而不是靠這個事件。
+
+## 圖投影（M4-3，2026-12-08）
+
+`osint-graph-worker` 訂 `cooccurrence.changed`（`crates/graph-worker/src/cooccurrence.rs`），逐對回 PG 讀
+`get_cooccurrence` 的當下值，不信 payload。完整規則（offset、failed_events）見 `docs/developer/graph-worker.md`「共現邊」。
+
+| 項目 | 內容 |
+|---|---|
+| 邊形狀 | 型別 `CO_OCCURS_WITH`、方向固定 `a → b`（`a < b`）、`confidence = 0.0`（共現不是語意關係）、`document_count` = PG 當下值 |
+| `relationship_id` | UUID v5，namespace `c8669c54-e4df-4959-a034-8385f226a5fa`（`graph_worker::COOCCURRENCE_EDGE_NAMESPACE`），key `"{a}\|{b}"`（小寫連字號）。同一對永遠同一個 id，刪邊不用查表。**namespace 不可改** |
+| 時間 | `first_seen`／`last_seen` 取 `entity_cooccurrences`，是**對應計算時間**（`mapped_at`），不是文件發布時間 |
+| PG 無列 | 刪邊（不存在也算成功）→ `deleted` |
+| 一端不存在 | 不寫、刪殘留邊 → `skipped_missing` |
+| 一端已合併（`merged_into` 有值） | 不寫、刪殘留邊 → `skipped_merged`。過時配對要 cooccurrence-worker `--rebuild` 重算 |
+| payload 不合格 | 不寫圖、寫 failed_events、提交 → `invalid` |
+| 有界 | 單則 ≤ 500 對，循序處理，不 spawn |
+
+指標（graph-worker `/metrics`，埠 18086）：`osint_graph_worker_cooccurrence_applied_total`、
+`osint_graph_worker_cooccurrence_deleted_total`、`osint_graph_worker_cooccurrence_skipped_merged_total`、
+`osint_graph_worker_cooccurrence_skipped_missing_total`、`osint_graph_worker_cooccurrence_invalid_total`。
+
+寫入後讀取端仍看不到（M4-1 排除）；公開 API 暫不開放（D9-9）。
+
+**既有配對上圖**：跑 `osint-graph-worker --rebuild`。M4-3 只處理上線**之後**發出的事件，上線前已存在、之後計數沒變的配對
+（2026-12-07 回填後 1,806 對）不會有事件；graph-worker `--rebuild` 的共現階段（M4-4）逐對寫入，並 sweep 掉圖上 PG 已沒有的共現邊。
+對帳看 `GET /api/v1/ops/graph` 的 `counts.cooccurrence_edges`：`pg` 是「兩端存在且未合併、應上圖」的配對數，
+**不是** `/ops/cooccurrence` 的 `pairs`（差額是一端已合併／不存在的，另列 `pg_merged_endpoint`／`pg_missing_endpoint`）。
+（`EventConsumer` 設 `auto.offset.reset=earliest`（`crates/core-events/src/kafka.rs`），graph-worker 的 group
+第一次訂這個 topic 時會從 broker 上仍保留的最早一則讀起；那些只涵蓋 M4-2 生產者上線後**有變動**的配對，
+不是全部既有配對。重放結果一樣收斂到 PG 現值。）
 
 ### 設定 `[cooccurrence_worker]`
 
@@ -125,6 +179,7 @@
 | `osint_cooccurrence_worker_pairs_added_total` | `document_count` +1 的配對數 |
 | `osint_cooccurrence_worker_pairs_removed_total` | `document_count` −1 的配對數 |
 | `osint_cooccurrence_worker_skipped_chunks_total` | 因單段實體數 > K 整段不配對的段落數 |
+| `osint_cooccurrence_worker_events_enqueued_total` | 與對應同一交易寫進 outbox 的 `cooccurrence.changed` 則數（一份文件可能多則） |
 
 ### `GET /api/v1/ops/cooccurrence`
 
@@ -148,8 +203,32 @@ viewer 以上、唯讀。回 `CooccurrenceStats` 全部欄位；只依賴 Postgr
 - `crates/cooccurrence-worker/tests/e2e.rs`（一次性 DB＋一次性 topic namespace）：先到 `document.chunked` → waiting、
   不寫；補 claim、`entity.extracted` 到 → mapped、配對正確；重送 → delta 空、計數不變；有 claim 沒段落 → waiting；
   `--rebuild`（page_size 2、6 份文件含 1 份不就緒）、冪等、merge 後重算、停止訊號。
+  M4-2：首次對應後 outbox 恰一則、pairs 正確；重送不新增列；waiting 不寫；rebuild 每份一則、第二次 0 則、
+  merge 後歸零的配對再一則；780 對切成 500＋280 兩則（`events_split_when_changed_pairs_exceed_limit`）。
+- conformance（PG／SQLite）：`assert_chunk_entity_transactional`、`assert_chunk_entity_concurrent_in_tx`（見 `storage-adapters.md`）。
 - conformance（PG／SQLite）：`list_document_mentions` 不截斷；`merged_entity_refs`、`unmapped_ready_documents` 差值。
 - core-api：`ops_cooccurrence_returns_all_stats_fields`（503 → 200 含全部欄位）、未認證 401、沒 store 時 503。
+
+## 讀取端排除（M4-1，2026-12-08）
+
+先讓所有讀取路徑「看不到」共現邊，再開始寫邊（M4-3）——順序反過來的話，邊一上圖
+resolver 的 graph-context Jaccard、discovery 的 graph expansion、Graph API 的結果都會變，
+而且不會報錯。
+
+- 常數：`storage_core::CO_OCCURS_WITH`（`co_occurs_with`）、`CO_OCCURS_WITH_GRAPH_TYPE`（`CO_OCCURS_WITH`）。
+- `GraphEdge.document_count: Option<u32>`：共現權重；`None` 時 JSON 不含這個鍵（相容變更）。
+- adapter（Neo4j、Mock）的 neighbors／relationships／shortest_path／query 一律排除共現邊；
+  `relationship_types` 含 `co_occurs_with` → `ConstraintViolation`。core-api 四個圖讀取端點
+  （`GET .../neighbors`、`GET .../relationships`、`GET /graph/path`、`POST /graph/query`）先回 **400**，
+  訊息說明尚未開放（owner 裁決 D9-9：公開 API 在 GraphRAG 讀取端完成前不開放共現邊）。
+- `upsert_edge` 允許寫共現邊；Neo4j 為 `CO_OCCURS_WITH` 建 `relationship_id` unique constraint。
+- 沒有任何公開路徑能讀出共現邊；測試靠 adapter 的 `stored_edge`（不在 trait 上）確認邊真的寫進去了。
+- Cypher 細節與 conformance 設計見 `storage-adapters.md`「共現邊在讀取端看不到」。
+
+測試：conformance `assert_graph_cooccurrence_excluded`（Mock、Neo4j）、resolver
+`graph_context::tests::cooccurrence_edges_do_not_change_candidates`、discovery
+`graph_expansion::tests::cooccurrence_edges_do_not_change_candidates`、core-api
+`graph_endpoints_reject_cooccurrence_relationship_type_with_400`、`GraphEdge` serde（`traits::tests`）。
 
 ## 乾跑（真實資料、不寫入）
 
@@ -179,3 +258,24 @@ cargo run --release -p cooccurrence --example dry_run -- --k 50 < docs.jsonl
 - §30 重切成 `record@2` 後重跑乾跑：chunk_entities 6,072、相異配對 1,806、`≥2` 份 107、最大 degree 28、
   同 offset 排除 459、跳過 0——與 M3 正式回填完全一致（見上方 `--rebuild` 一節）。
 - 這批全是匯入資料，**數字不能外推到網頁／報告**。K 的預設值要等那類語料進來後用實測分佈重定。
+
+## M4 驗收（2026-12-08，開發 DB）
+
+順序：舊 image `--rebuild`（只有關係邊）→ 拍非共現一跳鄰居快照 → `make image-build`、
+`up -d --force-recreate osint-api osint-graph-worker osint-cooccurrence-worker` → 新 image `--rebuild` → 對帳。
+
+| 驗證 | 預期 | 實測 |
+|---|---|---|
+| 432 個實體的非共現一跳鄰居（`type(r) <> "CO_OCCURS_WITH"`），上圖前後 | 逐筆相同 | 不同 **0**、多出 **0** |
+| rebuild 共現階段 | — | 掃 1,806、寫入 1,806、跳過 0、失敗 0、sweep 0（圖上原本沒有共現邊） |
+| `:Entity` 節點 | 1,276 | 1,276 |
+| `CO_OCCURS_WITH` 邊數／`sum(document_count)` | 1,806／2,061（PG） | 1,806／2,061 |
+| 方向（a < b）錯誤／epoch 種類 | 0／1 | 0／1 |
+| `/ops/graph` `counts` | 三項 diff 0 | `entity_nodes` 1276/1276、`relationship_edges` 280/280、`cooccurrence_edges` 1806/1806，`in_sync: true` |
+
+- 鄰居快照比的是 Discovery `graph_expansion` 與 resolver `graph_context` 共同依賴的 neighbors 讀法（M4-1 已證明兩者走同一條 adapter 路徑）。
+  沒有直接觸發 Discovery：它會寫候選、消耗每日配額。
+- **未驗證：事件路徑的真實串接**（cooccurrence-worker → outbox → 郵差 → Redpanda → graph-worker → Neo4j）。開發 DB 的對應都在 M4-2 之前寫入，
+  沒有 `cooccurrence.changed` 事件；要觸發得在開發 DB 製造假變更，判斷不值得。各段分別驗過（M4-2 真 PG e2e、郵差既有機制、
+  M4-3 SQLite＋Mock、Neo4j adapter conformance）。下次有新文件產生共現變化時，看 `/ops/graph` `cooccurrence_edges.diff` 確認。
+- `/ops/graph` 用 `scripts/dev-token.py --role viewer` 取 token；osint-api 在 `18080`（不是 8080，8080 是 OpenCTI）。

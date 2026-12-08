@@ -153,6 +153,7 @@ Redpanda 上共有 29 個主題（topic）。以下按功能分類，並標明�
 | 主題 | 生產者 | 消費者 |
 |---|---|---|
 | `document.chunked` | osint-chunk-worker（段落有變更才發；重送同一份文件、段落沒變不發） | osint-chunk-embedder（只取文件 id，段落從 PostgreSQL 重讀，向量寫進 OpenSearch `osint-chunks`）、osint-cooccurrence-worker（與 `entity.extracted` 合流：兩邊都完成才計算段落共現） |
+| `cooccurrence.changed` | osint-cooccurrence-worker（共現計數有變的實體配對；與計數寫入同一交易排入 outbox，由 osint-api 送出；結果沒變不發；每則最多 500 對） | osint-graph-worker（逐對回 PostgreSQL 讀當下計數，寫入或刪除圖上的共現關係；圖查詢 API 目前看不到這種關係） |
 
 ---
 

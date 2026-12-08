@@ -2489,6 +2489,8 @@ async fn ops_graph_reports_projection_status_from_neo4j() {
     let graph_projection = Arc::new(core_api::GraphProjectionState {
         store: Arc::new(neo4j) as Arc<dyn storage_core::ProjectionStore + Send + Sync>,
         projection: projection.clone(),
+        counts: None,
+        source: None,
     });
 
     let stack = connect_stack().await;
@@ -2513,6 +2515,214 @@ async fn ops_graph_reports_projection_status_from_neo4j() {
     );
     assert!(body["rebuild"]["written"].is_number(), "{body}");
     assert!(body["lag"].is_object(), "{body}");
+    // counts 沒接（counts/source = None）：不 503，counts null 並附原因。
+    assert!(body["counts"].is_null(), "{body}");
+    assert!(
+        body["counts_error"]
+            .as_str()
+            .is_some_and(|m| m.contains("未接上")),
+        "{body}"
+    );
+}
+
+/// 真實 Neo4j ＋ 一次性 PG：`counts` 欄位齊全。值不斷言——開發 Neo4j 與其他測試共用
+/// （storage-neo4j conformance 會 wipe），同時跑時數字會變；值的正確性由下一支（mock 圖）驗。
+#[tokio::test]
+async fn ops_graph_counts_fields_present_with_real_neo4j() {
+    load_workspace_dotenv();
+    let uri = required_env("NEO4J_URI").expect("NEO4J_URI");
+    let user = required_env("NEO4J_USER").expect("NEO4J_USER");
+    let password = required_env("NEO4J_PASSWORD").expect("NEO4J_PASSWORD");
+    assert!(uri.contains("127.0.0.1") || uri.contains("localhost"));
+    let neo4j = storage_neo4j::Neo4jStore::connect(&uri, &user, &password, 2)
+        .await
+        .expect("連 Neo4j");
+    let stack = connect_stack().await;
+    let graph_projection = Arc::new(core_api::GraphProjectionState {
+        store: Arc::new(neo4j.clone()) as Arc<dyn storage_core::ProjectionStore + Send + Sync>,
+        projection: core_config::GraphWorkerSection::default().projection,
+        counts: Some(Arc::new(neo4j)),
+        source: Some(Arc::new(stack.pg.clone())),
+    });
+    let api = build_api_with_backends(
+        &stack,
+        None,
+        Vec::new(),
+        Vec::new(),
+        Some(graph_projection),
+        false,
+        None,
+    );
+    let (status, body, _) = send(&api.app, get("/api/v1/ops/graph", &api.viewer)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["counts_error"].is_null(), "{body}");
+    let counts = &body["counts"];
+    for key in ["entity_nodes", "relationship_edges", "cooccurrence_edges"] {
+        for f in ["pg", "neo4j", "diff"] {
+            assert!(counts[key][f].is_number(), "缺 counts.{key}.{f}：{body}");
+        }
+    }
+    assert!(
+        counts["relationship_edges"]["pg_touching_merged"].is_u64(),
+        "{body}"
+    );
+    for f in [
+        "pg_pairs_total",
+        "pg_merged_endpoint",
+        "pg_missing_endpoint",
+    ] {
+        assert!(counts["cooccurrence_edges"][f].is_u64(), "缺 {f}：{body}");
+    }
+    assert!(counts["in_sync"].is_boolean(), "{body}");
+}
+
+/// 計數值的正確性：一次性 PG ＋ 記憶體圖（不碰共用的開發 Neo4j）。
+///
+/// PG：E→E relationship 1 條、Document→Entity 1 條（不算）、可上圖共現 1 對、一端已合併的共現 1 對。
+/// 圖：故意漏掉共現邊、多一個節點 → diff 要指出「圖上少 1 條共現、多 1 個節點」。
+#[tokio::test]
+async fn ops_graph_counts_reconcile_pg_against_graph() {
+    use storage_core::{ChunkEntityStore, GraphStore};
+    let stack = connect_stack().await;
+    let e = |n: &str| new_entity(EntityType::Organization, n, n);
+    let (a, b, c) = (e("cnt-a"), e("cnt-b"), e("cnt-c"));
+    let survivor = e("cnt-survivor");
+    let mut merged = e("cnt-merged");
+    for ent in [&a, &b, &c, &survivor, &merged] {
+        stack.pg.put_entity(ent).await.unwrap();
+    }
+    let rel = |s: Uuid, t: Uuid, ty| Relationship {
+        id: Uuid::now_v7(),
+        source_object_id: s,
+        relationship_type: ty,
+        target_object_id: t,
+        confidence: 0.8,
+        first_seen: Utc::now(),
+        last_seen: Utc::now(),
+        evidence_count: 1,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    stack
+        .pg
+        .put_relationship(&rel(a.id, b.id, RelationshipType::AssociatedWith))
+        .await
+        .unwrap();
+    let doc = new_document(DocumentType::Article, None);
+    stack.pg.put_document(&doc).await.unwrap();
+    stack
+        .pg
+        .put_relationship(&rel(doc.id, a.id, RelationshipType::Mentions))
+        .await
+        .unwrap();
+    // 共現：b-c（可上圖）、a-merged（之後合併）。同一份文件同一段。
+    let chunk = Uuid::now_v7();
+    let ents = [a.id, b.id, c.id, merged.id];
+    let mapping = storage_core::DocumentMapping {
+        document_id: doc.id,
+        entities: ents
+            .iter()
+            .enumerate()
+            .map(|(i, id)| storage_core::ChunkEntity {
+                chunk_id: chunk,
+                document_id: doc.id,
+                entity_id: *id,
+                source: storage_core::ChunkEntitySource::Extraction,
+                mention_count: 1,
+                first_char: u32::try_from(i).unwrap(),
+            })
+            .collect(),
+        pairs: [
+            storage_core::EntityPair::new(b.id, c.id).unwrap(),
+            storage_core::EntityPair::new(a.id, merged.id).unwrap(),
+        ]
+        .into_iter()
+        .collect(),
+        state: storage_core::MappingState {
+            chunk_strategy: "fixed".into(),
+            chunk_strategy_version: 1,
+            chunk_ids_hash: "e2e".into(),
+            extractor_version: "e2e".into(),
+            mapper_version: 1,
+            skipped_chunks: 0,
+            mapped_at: Utc::now(),
+        },
+    };
+    stack.pg.replace_document_mapping(&mapping).await.unwrap();
+    merged.merged_into = Some(survivor.id);
+    stack.pg.put_entity(&merged).await.unwrap();
+
+    // 圖：a、b 與 a→b 邊（對的），外加一個 PG 不會投影的孤立節點；共現邊故意沒寫。
+    let graph = Arc::new(storage_core::mock::MockGraphStore::new());
+    for (ent, ty) in [
+        (&a, "organization"),
+        (&b, "organization"),
+        (&survivor, "organization"),
+    ] {
+        graph
+            .upsert_node(&storage_core::GraphNode {
+                entity_id: ent.id,
+                entity_type: ty.into(),
+                display_name: ent.name.clone(),
+                attributes: json!({}),
+            })
+            .await
+            .unwrap();
+    }
+    graph
+        .upsert_edge(&storage_core::GraphEdge {
+            relationship_id: Uuid::now_v7(),
+            source: a.id,
+            target: b.id,
+            relationship_type: "associated_with".into(),
+            confidence: 0.8,
+            first_seen: Utc::now(),
+            last_seen: Utc::now(),
+            document_count: None,
+        })
+        .await
+        .unwrap();
+
+    let graph_projection = Arc::new(core_api::GraphProjectionState {
+        store: graph.clone() as Arc<dyn storage_core::ProjectionStore + Send + Sync>,
+        projection: "osint-graph-e2e".into(),
+        counts: Some(graph.clone()),
+        source: Some(Arc::new(stack.pg.clone())),
+    });
+    let api = build_api_with_backends(
+        &stack,
+        None,
+        Vec::new(),
+        Vec::new(),
+        Some(graph_projection),
+        false,
+        None,
+    );
+    let (status, body, _) = send(&api.app, get("/api/v1/ops/graph", &api.viewer)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let counts = &body["counts"];
+    assert_eq!(
+        counts["relationship_edges"],
+        json!({"pg": 1, "neo4j": 1, "diff": 0, "pg_touching_merged": 0}),
+        "Document→Entity 不算：{body}"
+    );
+    assert_eq!(
+        counts["cooccurrence_edges"],
+        json!({
+            "pg": 1, "neo4j": 0, "diff": -1,
+            "pg_pairs_total": 2, "pg_merged_endpoint": 1, "pg_missing_endpoint": 0
+        }),
+        "一端已合併那對不算應上圖；圖上少 b-c：{body}"
+    );
+    // PG 應有節點 = {a, b}（relationship）∪ {b, c}（可上圖共現）= 3；圖上 a、b、survivor = 3，
+    // 數字相同但成員不同——計數只能看出量，看不出成員（文件有寫這個限制）。
+    assert_eq!(
+        counts["entity_nodes"],
+        json!({"pg": 3, "neo4j": 3, "diff": 0}),
+        "{body}"
+    );
+    assert_eq!(counts["in_sync"], false, "{body}");
+    assert!(body["counts_error"].is_null(), "{body}");
 }
 
 /// `/ops/chunks`：PG 段落數對 OpenSearch 段落向量數。用一次性 index，只寫一筆向量，

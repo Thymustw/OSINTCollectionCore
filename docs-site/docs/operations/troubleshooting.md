@@ -167,6 +167,36 @@ curl -s http://127.0.0.1:18091/ready
 
 ---
 
+### 關聯圖查不到東西，或數量對不上
+
+**症狀**：圖查詢（鄰居、關聯）回空結果或比預期少；`GET /api/v1/ops/graph` 的 `rebuild.state` 卻顯示 `completed`。
+
+**先看對帳數字**：
+
+```bash
+curl -s http://127.0.0.1:18080/api/v1/ops/graph \
+  -H "Authorization: Bearer $TOKEN" | jq '{rebuild: .rebuild.state, counts, counts_error}'
+```
+
+`counts` 的每一項都有 `pg`（資料庫應有）、`neo4j`（圖上實際）、`diff`（圖上 − 資料庫；負數＝圖上少、正數＝圖上多）。
+先確認 `GET /api/v1/ops/queues` 的 `graph-worker` 積壓是 0 再判斷——還在處理時數字會跳動。
+
+| 看到 | 原因 | 解法 |
+|---|---|---|
+| `entity_nodes.neo4j` 是 0，`pg` 不是 0 | 關聯圖是空的（被清空過，或從沒建過） | `make rebuild-graph` |
+| 某一項 `diff` 是負數 | 圖上少了資料（更新通知遺失或寫入失敗） | `make rebuild-graph` |
+| `cooccurrence_edges.diff` 是正數 | 圖上留著資料庫已沒有的共現關係 | `make rebuild-graph`（會清掉多餘的共現關係） |
+| `relationship_edges.diff` 或 `entity_nodes.diff` 是正數 | 資料庫已刪除的實體或關聯還留在圖上；增量重建不刪這兩種 | `make rebuild-graph-drop`（重建期間圖查詢結果會變少） |
+| `rebuild.cooccurrence.sweep` 是 `skipped` | 上次重建中途失敗或被停止，多餘的共現關係沒有清 | 看 `rebuild.last_error`，處理後重跑 `make rebuild-graph` |
+| `counts` 是 `null` | 對帳查詢失敗或逾時，`counts_error` 有原因 | 看 `GET /api/v1/ops/health` 的 `neo4j_bolt`、`postgres` |
+
+`cooccurrence_edges` 的 `pg` 只算「兩端實體都存在且沒被合併」的配對；`pg_pairs_total` 是全部配對數，
+差額（`pg_merged_endpoint`）是一端已被合併、刻意不上圖的配對——那要用 `make rebuild-cooccurrence` 重算，不是圖的問題。
+
+數字相同不代表內容完全相同：多一筆、少一筆剛好抵銷時 `diff` 也是 0。
+
+---
+
 ### 埠號衝突
 
 **症狀**：`make compose-up` 或 `make compose-up-full` 失敗，錯誤訊息包含 `address already in use`。

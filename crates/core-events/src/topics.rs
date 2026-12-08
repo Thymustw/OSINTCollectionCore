@@ -93,6 +93,13 @@ pub enum EventTopic {
     /// partition key = `document_id`。M2 的段落向量化訂這個。
     #[serde(rename = "document.chunked")]
     DocumentChunked,
+
+    // ===== V0.4 前置（ADR-016 D9 M4，段落共現投影）=====
+    /// cooccurrence-worker 寫完一份文件的段落↔實體對應後，若有配對的 `document_count` 改變，
+    /// 與對應寫入**同一交易**寫進 outbox（D9-8）。payload 見 [`crate::CooccurrenceChanged`]。
+    /// partition key = `document_id`（偏離「entity → entity_id」預設，理由見 `docs/developer/events.md`）。
+    #[serde(rename = "cooccurrence.changed")]
+    CooccurrenceChanged,
 }
 
 impl EventTopic {
@@ -129,6 +136,7 @@ impl EventTopic {
             Self::AiCompleted => "ai.completed",
             Self::AiFailed => "ai.failed",
             Self::DocumentChunked => "document.chunked",
+            Self::CooccurrenceChanged => "cooccurrence.changed",
         }
     }
 
@@ -136,7 +144,7 @@ impl EventTopic {
     ///
     /// 沒有這個清單，漏掉一個 topic 的 `as_str` 分支只會在執行期才發現，
     /// 而且是以「送到錯誤 topic」的形式發現——那時訊息已經在別的 partition 上了。
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::RawCollected,
         Self::RawFailed,
         Self::ObjectNormalized,
@@ -167,6 +175,7 @@ impl EventTopic {
         Self::AiCompleted,
         Self::AiFailed,
         Self::DocumentChunked,
+        Self::CooccurrenceChanged,
     ];
 }
 
@@ -234,6 +243,13 @@ mod tests {
         assert_eq!(EventTopic::AiRequested.as_str(), "ai.requested");
         assert_eq!(EventTopic::AiCompleted.as_str(), "ai.completed");
         assert_eq!(EventTopic::AiFailed.as_str(), "ai.failed");
+
+        // ADR-016。
+        assert_eq!(EventTopic::DocumentChunked.as_str(), "document.chunked");
+        assert_eq!(
+            EventTopic::CooccurrenceChanged.as_str(),
+            "cooccurrence.changed"
+        );
     }
 
     /// `as_str()` 與 serde 的 `rename` 必須是同一個字串。
@@ -261,8 +277,9 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), total, "EventTopic::ALL 有重複的 topic 名稱");
-        // V0.1 的 10 個 + V0.2 §20 的 9 個 + V0.3 §18 的 10 個。新增 variant
-        // 時這個數字要一起改，否則 ALL 漏掉的那個不會被上面兩個測試檢查到。
-        assert_eq!(total, 30);
+        // V0.1 的 10 個 + V0.2 §20 的 9 個 + V0.3 §18 的 10 個 + ADR-016 的
+        // `document.chunked`、`cooccurrence.changed`。新增 variant 時這個數字要一起改，
+        // 否則 ALL 漏掉的那個不會被上面兩個測試檢查到。
+        assert_eq!(total, 31);
     }
 }

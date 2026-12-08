@@ -55,6 +55,9 @@ Domain 只依賴 `storage-core`。具體 adapter 由 bootstrap／composition 注
 | `SearchStore` | `storage-opensearch`；mock：`storage_core::mock::MockSearchStore` | OpenSearch 文件索引／查詢（`index`／`bulk_index`／`bulk_upsert_fields`／`query`／`search`／`delete`／`update_fields`／`vector_search`） |
 | `ProjectionStore` | `storage-opensearch`、`storage-neo4j` | 投影進度／lag／重建狀態（V0.2 Phase 0f）。見下方「`ProjectionStore`」 |
 | `GraphStore` | `storage-neo4j`；mock：`storage_core::mock::MockGraphStore` | 圖寫入／遍歷（V0.2 Phase 0g／Phase 2）。見下方「`GraphStore`」與「`storage-neo4j`」 |
+| `CooccurrenceEdgeStore` | `storage-neo4j`；mock：`MockGraphStore` | 共現邊寫入（帶 `rebuild_epoch`／`projected_at_ms`）與過時共現邊分批 sweep（ADR-016 D9 M4-4，`storage_core::graph_projection`）。graph-worker 專用，**不在 `GraphStore` 上** |
+| `GraphProjectionCounts` | `storage-neo4j`；mock：`MockGraphStore` | `/ops/graph` 的 `:Entity`／非共現邊／共現邊計數（M4-4） |
+| `GraphSourceCounts` | postgres + sqlite | 同一組計數在 canonical 端「應該是多少」（`GRAPH_SOURCE_COUNTS_SQL`，兩個 adapter 共用同一段 SQL；M4-4） |
 | `EmbeddingProvider` | `storage-opensearch`（`MlCommonsEmbeddingProvider`）；mock：`storage_core::mock::MockEmbeddingProvider` | 文字→向量（V0.2 Phase 3）。見下方「`EmbeddingProvider`」 |
 | `KeyValueStore` | `storage-redis`；mock：`storage_core::mock::MockKeyValueStore` | get/set/set_ex/del/expire。**第一個應用資料用途**是 Stage 5／embedding-worker 共用的向量暫存（`embedding-cache:v1:{content_hash}`，見下方） |
 | `ObjectStore` | `storage-s3` | SeaweedFS/S3 put/get/delete/exists |
@@ -260,7 +263,7 @@ SQLite schema 語意對齊 PostgreSQL，但不共用同一份 SQL（無 JSONB / 
 `find_entity_identifier_owner`／`put_resolution_candidate`。
 `crates/merge` 會在交易裡呼叫 `list_*`／`put_*`／`delete_relationship`／
 `put_merge_history`（見 `docs/developer/merge.md`）。
-DLQ 重放仍沒有生產呼叫端。graph-worker（`osint-graph-worker`）是 `GraphStore` 的生產寫入端：訂 `relationship.changed`，只投影 Entity→Entity 的邊。
+DLQ 重放仍沒有生產呼叫端。graph-worker（`osint-graph-worker`）是 `GraphStore` 的生產寫入端：訂 `relationship.changed`，只投影 Entity→Entity 的邊；另訂 `cooccurrence.changed` 寫／刪共現邊（M4-3）。
 
 | 方法 | 排序／契約 |
 |---|---|
@@ -315,6 +318,7 @@ DLQ 重放仍沒有生產呼叫端。graph-worker（`osint-graph-worker`）是 `
   - 未簽名請求 → HTTP 403 `<Code>AccessDenied</Code>`（沒有 anonymous identity）
   `object_store` 0.14.1 會把 HTTP 404 映成 `ObjectStoreError::NotFound`，`is_missing_bucket` / `is_missing_object` 的第一臂就會命中；字串比對（`NoSuchBucket` / `The specified bucket does not exist` / `NoSuchKey`）與 SeaweedFS 原文也一致。matcher **沒有改**。
 - Redis：key prefix `osint-core-conformance:`；TTL 用毫秒（PSETEX / PEXPIRE）。
+- Neo4j／Mock 共現邊排除：`assert_graph_cooccurrence_excluded`（見「共現邊在讀取端看不到」）。
 - Neo4j GraphStore：`assert_graph_store_contract`，節點／邊用 per-run UUID，測完
   `delete_node`（`DETACH DELETE`）清掉。**不 DROP constraint**。
   `GRAPH_MAX_HOPS` 是 adapter 硬上限 10；`KNOWN_RELATIONSHIP_TYPES` 是建
@@ -561,6 +565,32 @@ merge 橫跨 `entities`／`entity_aliases`／`entity_identifiers`／`relationshi
 - 交易內某一步失敗（例如撞 unique）→ 回 `Conflict`，回滾後**先前的寫入也不留**
 - commit 之前，交易外讀不到交易內的寫入
 
+### 交易 handle 上的 capability
+
+| 方法 | 回傳 | 加入時間 |
+|---|---|---|
+| `Transaction::store()` | `&dyn RelationalStore` | V0.2 Phase 0e |
+| `Transaction::outbox()` | `&dyn EventOutboxStore` | V0.3（見下方 `EventOutboxStore`） |
+| `Transaction::chunk_entities()` | `&dyn ChunkEntityStore` | ADR-016 D9 M4-2（2026-12-08） |
+
+三者是**同一條交易連線**。`chunk_entities()` 的用途是讓 `replace_document_mapping` 與
+`cooccurrence.changed` 的 `enqueue_outbox` 一起成功或一起回滾（cooccurrence-worker，見
+`docs/developer/cooccurrence.md`）。走這個 handle 時 adapter 不再自開交易：PostgreSQL 不再
+`pool.begin()`，SQLite 不再自己 `BEGIN IMMEDIATE`，寫入直接落在外部交易上。
+
+**SQLite `begin()` 用 `BEGIN IMMEDIATE`（2026-12-08 起）。** 原本是 sqlx 預設的 deferred 交易。
+deferred 交易「先讀後寫」（`replace_document_mapping` 先讀舊配對再寫）在 WAL 多連線下，升級寫鎖時
+若別的連線已經 commit 過會**立刻**回 SQLITE_BUSY（code 5）——`busy_timeout` 不涵蓋這種 snapshot
+升級失敗。實測：`assert_chunk_entity_concurrent_in_tx`（3 個 writer）在 deferred 下 3/3 次約 0.4 秒就回
+`database is locked`；改 IMMEDIATE 後 3/3 通過，`storage-sqlite`＋`merge` 全部測試也通過。
+代價：交易一開就握寫鎖（不是第一次寫才拿），其他寫入者排隊時間從「第一次寫入」提前到 `begin()`；
+這個 trait 的交易本來就是為了多筆寫入，唯讀路徑不開交易，所以不影響讀取。
+
+conformance：`assert_chunk_entity_transactional`（drop 不 commit → 對應與 outbox 都不存在；commit →
+都存在、payload 帶 delta 的配對；交易內 clear 後 rollback → 計數不變）與
+`assert_chunk_entity_concurrent_in_tx`（同 `assert_chunk_entity_concurrent`，但每次寫入走
+`begin → tx.chunk_entities() → tx.outbox() → commit`）。兩個都需要 `test-support` feature。
+
 ### 已知限制
 
 - **不支援巢狀交易**：在交易 handle 上再 `begin()` 回
@@ -673,6 +703,10 @@ storage 只負責用新結果取代整份文件的舊結果，並對 `document_c
 | `cooccurrence_stats()` | 已對應文件數、對應列數、配對數、**孤兒對應數**（`chunk_id` 不在 `document_chunks`）、跳過段數 |
 
 **同一個 mapping 重送 → delta 全空、計數不變。** 所以事件重送是 no-op。
+
+**交易：** 直接呼叫時 adapter 自開一條交易（SQLite 用 `BEGIN IMMEDIATE`）。要和其他寫入
+（例如 `cooccurrence.changed` outbox）同一交易時，改呼叫 `tx.chunk_entities().replace_document_mapping(..)`
+（見上方「交易 handle 上的 capability」）。
 
 兩邊都有的配對只把 `last_seen` 往後推（`GREATEST`／`max`），不會往回拉：舊事件晚到時不會把時間倒退。
 
@@ -840,6 +874,47 @@ Neo4j adapter（`storage-neo4j`）同時實作 `GraphStore` + `ProjectionStore`�
 
 沒有「原始查詢字串」的後門。運維臨時查詢走 Neo4j Browser。
 
+#### 共現邊在讀取端看不到（ADR-016 D9 M4-1，2026-12-08）
+
+`GraphEdge` 新增可選欄位 `document_count: Option<u32>`（共現權重，其他型別是
+`None`；`None` 時序列化**不輸出這個鍵**，既有回應位元組不變——
+API_COMPATIBILITY.md §2「new optional response fields」）。
+
+段落共現邊的型別常數在 `storage_core`：`CO_OCCURS_WITH`（`"co_occurs_with"`，
+`GraphEdge.relationship_type`／API 用）與 `CO_OCCURS_WITH_GRAPH_TYPE`
+（`"CO_OCCURS_WITH"`，Neo4j 關聯型別）。不要在別處寫字面字串。
+
+**所有 `GraphStore` 讀取方法預設排除共現邊**，行為等同它不存在：
+neighbors／relationships／shortest_path／query（四種 pattern，含 bounded walk）。
+理由是共現邊比語意關係多一個數量級，上圖後 resolver graph-context（Jaccard）、
+discovery graph expansion、Graph API 的結果都會被它改變——owner 裁決 D9-9：
+GraphRAG 讀取端完成前，公開 API 不開放共現邊。
+
+- `relationship_types` 指名共現邊（大小寫不分、`-` 等同 `_`）→
+  `StorageError::ConstraintViolation`，**不靜默忽略**。檢查放在 `max_hops == 0`、
+  `from == to` 這些 early return **之前**，同一個非法參數不會時錯時不錯。
+  core-api 在碰 store 之前先回 400（沒接 Neo4j 時也是 400 不是 503）。
+  共用 helper：`storage_core::reject_cooccurrence_filter`（adapter 讀取方法開頭呼叫）、
+  `is_cooccurrence_relationship_type`、錯誤訊息常數 `COOCCURRENCE_QUERY_DISABLED_MESSAGE`
+  （core-api 400 與 adapter 錯誤同一段文字）。新 adapter 實作 `GraphStore` 也要照做。
+- `upsert_edge` **允許**寫共現邊（graph-worker 消費 `cooccurrence.changed` 時使用，M4-3），`document_count`
+  存成邊屬性；`None` 寫成 null 等於不設。`delete_edge` 依 `relationship_id` 刪，不限型別，共現邊同樣適用、
+  刪不存在的邊回 `Ok`（conformance 驗證，M4-3 補）。
+- 讀出共現邊的唯一途徑是 adapter 的測試用方法：`MockGraphStore::stored_edge`、
+  `Neo4jStore::stored_edge`（`#[doc(hidden)]`），不在 trait 上，core-api 拿不到。
+  conformance 用它確認「邊真的寫進去了」，讀不到才算排除生效。
+- Mock：`edge_matches` 第一行排除，所有遍歷都經過它。
+- Neo4j：見下方 Cypher schema 表的「共現邊排除」列。
+
+conformance：`assert_graph_cooccurrence_excluded`（Mock 與 Neo4j 都跑）。小圖
+a─b─c─d 先快照 neighbors／relationships（a、b、d、孤立點 x）、shortest_path、
+`query` 四種 pattern，max_hops 1／2／3 與帶過濾的組合；再寫入會**縮短路徑**
+（a─d、b─d）與**新增鄰居**（a─x、x─c）的共現邊，斷言所有結果逐一相同。
+突變測試確認過：拿掉 mock 的排除，三支共現測試（conformance、resolver、discovery）
+全紅；拿掉 Cypher 的排除，Neo4j conformance 紅。
+
+計數查詢（M4-4）尚未提供。
+
 ### `storage-neo4j`（V0.2 Phase 2）
 
 真實圖投影。連線由呼叫端注入（`Neo4jStore::connect(bolt_uri, username, password, pool_max)`），
@@ -863,9 +938,10 @@ store.upsert_edge(&edge).await?;
 啟動時 `connect` 會呼叫 `ensure_constraints`（也可單獨再跑；`IF NOT EXISTS` 冪等）：
 
 - `:Entity` 上 `entity_id` unique
-- `core_model::RelationshipType` 的 13 個變體各一條 relationship uniqueness
-  （`relationship_id`）。Community 版的這個 constraint **必須綁特定關聯型別**，
-  不能寫一條涵蓋全部型別的。執行期才出現的未知型別字串不建 constraint，
+- `core_model::RelationshipType` 的 17 個變體，加上 `CO_OCCURS_WITH`（段落共現邊，
+  不是 canonical relationship 所以不在 enum 裡），各一條 relationship uniqueness
+  （`relationship_id`，constraint 名 `rel_id_unique_<TYPE>`）。Community 版的這個
+  constraint **必須綁特定關聯型別**，不能寫一條涵蓋全部型別的。執行期才出現的未知型別字串不建 constraint，
   靠 `MERGE (s)-[r:$($relType)]->(t)` 保證同一對同一型別只有一條。
 
 #### Cypher schema
@@ -880,6 +956,16 @@ store.upsert_edge(&edge).await?;
 | 關聯型別 | `associated_with` → `ASSOCIATED_WITH`（`to_uppercase`） | Cypher 型別慣例 |
 | `max_hops` | 硬上限 **10**，超過回 `ConstraintViolation` | 無界 `[*]` 會掃完整張圖 |
 | 關係型別過濾 | 變長路徑用 `[*1..N]` + `WHERE ALL(... type(r) IN $relTypes)` | Neo4j 5.26 的 `[:$any($list)*1..N]` 在變長時**不過濾**（單跳 `$any` 正常；`*1..1` 仍會掃到其他型別）。本機 Community 5.26.30 已實測 |
+| 共現邊排除 | `EdgeFilters::where_all_rels` **永遠**輸出 `WHERE ALL(r IN relationships(path) WHERE type(r) <> 'CO_OCCURS_WITH' ...)`；neighbors、relationships、shortest_path（緊跟 `shortestPath` 的 MATCH，搜尋時就套用）、bounded_walk 四條 Cypher 都掛它，`query` 走這四者 | 不能寫 `[:!CO_OCCURS_WITH*1..N]`：Neo4j 5.26 拒絕變長 pattern 用 type expression（實測）。舊版「沒過濾就省略 WHERE」的分支已刪，新增讀取 Cypher 必須掛 `where_all_rels` |
+
+**共現邊寫入與 sweep（M4-4）**：`upsert_cooccurrence_edge` 只收 `co_occurs_with`，`MERGE (s)-[r:CO_OCCURS_WITH]->(t)` 後
+`SET` 全部內容欄位＋`rebuild_epoch`（`None` → null，即移除屬性）＋`projected_at_ms = timestamp()`（伺服器時鐘，毫秒）。
+`sweep_stale_cooccurrence_edges` 是
+`MATCH ()-[r:CO_OCCURS_WITH]->() WHERE (r.rebuild_epoch IS NULL OR r.rebuild_epoch <> $epoch) AND coalesce(r.projected_at_ms, 0) < $before WITH r LIMIT $limit DELETE r`，
+一批一個交易，`limit` 夾在 1..=10,000。M4-4 之前用 `upsert_edge` 寫的共現邊沒有這兩個屬性，視為 (null, 0)，會被第一次 rebuild sweep 或改寫。
+計數三個 Cypher 都是 count store 形狀（`MATCH (n:Entity)`、`MATCH ()-[r]->()`、`MATCH ()-[r:CO_OCCURS_WITH]->()`），
+非共現邊 = 全部邊 − 共現邊（`:ProjectionState` 沒有邊）。rebuild 共現階段狀態存在 `:ProjectionState.rebuild_cooccurrence_json`。
+契約：conformance `assert_cooccurrence_sweep_and_counts`（**會 wipe**，同 graph 契約）。
 
 `delete_node` 用 `DETACH DELETE`。`delete_edge` 只靠 `relationship_id` property
 定位（`MATCH ()-[r {relationship_id: $rid}]-() DELETE r`），不需要兩端 entity_id。

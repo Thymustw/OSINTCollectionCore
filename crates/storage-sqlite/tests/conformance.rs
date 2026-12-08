@@ -220,9 +220,21 @@ async fn sqlite_chunk_entity_store_contract() {
         Ok(()) => storage_core::conformance::assert_chunk_entity_concurrent(&store, 3).await,
         Err(err) => Err(err),
     };
+    // ADR-016 D9 M4-2：外部交易（不再 BEGIN IMMEDIATE）＋outbox 的原子性與並發。
+    // SQLite 重點是外部交易升級寫鎖時會不會回 SQLITE_BUSY。
+    let concurrent = match concurrent {
+        Ok(()) => {
+            storage_core::conformance::assert_chunk_entity_transactional(&store, "sqlite").await
+        }
+        Err(err) => Err(err),
+    };
+    let concurrent = match concurrent {
+        Ok(()) => storage_core::conformance::assert_chunk_entity_concurrent_in_tx(&store, 3).await,
+        Err(err) => Err(err),
+    };
     drop(store);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-    concurrent.expect("chunk entity store：diff-replace 計數／冪等／clear／輸入檢查／分頁／對帳／CASCADE 不減計數／並發");
+    concurrent.expect("chunk entity store：diff-replace 計數／冪等／clear／輸入檢查／分頁／對帳／CASCADE 不減計數／並發／交易＋outbox");
 }

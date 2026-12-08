@@ -404,7 +404,8 @@ curl -s "$API/objects/$DOC_ID/similar?limit=10" -H "Authorization: Bearer $TOKEN
 curl -s -o /dev/null -w '%{http_code}\n' $API/ops/health -H "Authorization: Bearer $TOKEN"
 curl -s $API/ops/health -H "Authorization: Bearer $TOKEN"
 
-# 圖投影 lag／rebuild（沒接 Neo4j 回 503）
+# 圖投影 lag／rebuild，以及 PG 對 Neo4j 的數量對帳 counts（沒接 Neo4j 回 503；counts 查不到時是 null 並附 counts_error）。
+# counts.*.diff = 圖上 − PG：負＝圖上少、正＝圖上多；判讀見 docs/operations/OPERATIONS.md「圖投影計數對帳」
 curl -s $API/ops/graph -H "Authorization: Bearer $TOKEN"
 
 # 段落向量有沒有跟上段落表（沒接 Postgres 或 OpenSearch 回 503）。

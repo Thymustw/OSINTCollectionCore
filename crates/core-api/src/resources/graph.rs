@@ -9,6 +9,12 @@
 //! Job 已有 `parameters` 欄位，但這條 API **仍然不接受 drop 旗標**。
 //! drop 是破壞性操作，不該只憑一個 HTTP 請求就觸發。全清重建請用 CLI：
 //! `osint-graph-worker --rebuild --drop`。
+//!
+//! # 共現邊不開放（ADR-016 D9-9）
+//!
+//! 段落共現邊（`co_occurs_with`）在 GraphRAG 讀取端完成前不從任何公開路徑讀出：
+//! adapter 層預設排除它，`relationship_types` 指名它在這裡先回 400
+//! （[`reject_cooccurrence_type`]），不等到 adapter 才擋。
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -20,7 +26,10 @@ use uuid::Uuid;
 
 use core_model::Job;
 use core_security::{Permission, Principal};
-use storage_core::{GraphEdge, GraphNode, GraphPath, GraphQuery, GraphTraversalOptions};
+use storage_core::{
+    COOCCURRENCE_QUERY_DISABLED_MESSAGE, GraphEdge, GraphNode, GraphPath, GraphQuery,
+    GraphTraversalOptions, is_cooccurrence_relationship_type,
+};
 
 use crate::error::ApiError;
 use crate::extractors::ClientIp;
@@ -103,6 +112,19 @@ fn split_csv(raw: Option<&str>) -> Option<Vec<String>> {
     if parts.is_empty() { None } else { Some(parts) }
 }
 
+/// `relationship_types` 含 `co_occurs_with` → 400。訊息與 adapter 的
+/// `ConstraintViolation` 共用 [`COOCCURRENCE_QUERY_DISABLED_MESSAGE`]。
+fn reject_cooccurrence_type(options: &GraphTraversalOptions) -> Result<(), ApiError> {
+    if options
+        .relationship_types
+        .as_deref()
+        .is_some_and(|types| types.iter().any(|t| is_cooccurrence_relationship_type(t)))
+    {
+        return Err(ApiError::bad_request(COOCCURRENCE_QUERY_DISABLED_MESSAGE));
+    }
+    Ok(())
+}
+
 fn traversal_options(query: &GraphTraversalQuery) -> Result<GraphTraversalOptions, ApiError> {
     let time_range = match (query.time_from, query.time_to) {
         (Some(from), Some(to)) => Some((from, to)),
@@ -120,13 +142,15 @@ fn traversal_options(query: &GraphTraversalQuery) -> Result<GraphTraversalOption
             ));
         }
     };
-    Ok(GraphTraversalOptions {
+    let options = GraphTraversalOptions {
         max_hops: query.max_hops.unwrap_or(1),
         relationship_types: split_csv(query.relationship_types.as_deref()),
         entity_types: split_csv(query.entity_types.as_deref()),
         min_confidence: query.min_confidence,
         time_range,
-    })
+    };
+    reject_cooccurrence_type(&options)?;
+    Ok(options)
 }
 
 /// `GET /api/v1/graph/entities/{id}/neighbors`。viewer 以上。
@@ -190,6 +214,8 @@ pub async fn query(
     Json(body): Json<GraphQuery>,
 ) -> Result<Json<Vec<GraphPath>>, ApiError> {
     principal.role.require(Permission::Read)?;
+    // 在 graph_store 之前：沒接 Neo4j 時參數錯誤仍回 400，不是 503。
+    reject_cooccurrence_type(&body.options)?;
     let paths = graph_store(&state)?
         .query(&body)
         .await
@@ -311,6 +337,23 @@ mod tests {
         let to = Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap();
         let options = traversal_options(&query(None, None, Some(from), Some(to), None)).unwrap();
         assert_eq!(options.time_range, Some((from, to)));
+    }
+
+    #[test]
+    fn cooccurrence_relationship_type_is_400() {
+        for raw in [
+            "co_occurs_with",
+            "mentions,co_occurs_with",
+            "CO_OCCURS_WITH",
+            "co-occurs-with",
+        ] {
+            let err = traversal_options(&query(Some(raw), None, None, None, None)).unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{raw}");
+            assert!(err.message.contains("co_occurs_with"), "{}", err.message);
+            assert!(err.message.contains("尚未開放"), "{}", err.message);
+        }
+        // 其他型別照常。
+        traversal_options(&query(Some("mentions"), None, None, None, None)).unwrap();
     }
 
     /// `#[serde(flatten)]` 曾讓 `max_hops=4` 變成 400；這支從 URI 解，

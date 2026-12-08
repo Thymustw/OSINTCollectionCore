@@ -263,7 +263,8 @@ rebuild-index-drop:
 run-graph-worker:
 	$(CARGO) run -p graph-worker --bin osint-graph-worker
 
-# 從 PostgreSQL 補齊投影（既有節點/邊覆寫，**不刪**已經不該存在的幽靈節點）。
+# 從 PostgreSQL 補齊投影（既有節點/邊覆寫，**不刪**已經不該存在的幽靈節點／relationship 邊）。
+# 第二階段補共現邊並 sweep 圖上 PG 已沒有的 CO_OCCURS_WITH（ADR-016 D9 M4-4）。
 rebuild-graph:
 	$(CARGO) run -p graph-worker --bin osint-graph-worker -- --rebuild
 

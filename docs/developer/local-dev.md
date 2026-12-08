@@ -678,3 +678,12 @@ postgres／opensearch／seaweedfs，跑 workspace 測試的話會被連帶弄壞
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.dev.yml \
   start postgres opensearch seaweedfs
 ```
+
+## 呼叫 API 的 dev token
+
+```bash
+export TOKEN=$(python3 scripts/dev-token.py --role viewer)   # admin（預設）／operator／viewer，--ttl 秒數
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18080/api/v1/ops/graph
+```
+
+osint-api 容器對外是 **18080**（8080 是主機上的 OpenCTI）。token 不要印出或貼進對話。

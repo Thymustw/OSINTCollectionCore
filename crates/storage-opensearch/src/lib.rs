@@ -900,6 +900,7 @@ impl ProjectionStore for OpenSearchStore {
                 .get("rebuild_last_error")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            cooccurrence: None,
         })
     }
 

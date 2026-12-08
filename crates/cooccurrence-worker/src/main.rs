@@ -6,6 +6,9 @@
 //! osint-cooccurrence-worker --rebuild    從 PostgreSQL 重算全部有段落的文件後結束
 //! ```
 //!
+//! 兩種模式都走同一條寫入路徑：對應與 `cooccurrence.changed` outbox 同一交易（ADR-016 D9-8）。
+//! outbox 由 `osint-api` 的郵差送出，這個 binary 不需要 producer。
+//!
 //! **不訂 `entity.merged`**：整個 codebase 沒有任何 producer（只有 topics.rs 定義），訂了只會
 //! 靜默永遠收不到。merge 後的過時對應由 `--rebuild` 與 `/ops/cooccurrence` 的
 //! `merged_entity_refs` 對帳處理。
@@ -30,7 +33,7 @@ const LAG_TIMEOUT: Duration = Duration::from_secs(2);
 
 const USAGE: &str = "用法：
   osint-cooccurrence-worker            常駐消費 entity.extracted、document.chunked
-  osint-cooccurrence-worker --rebuild  從 PostgreSQL 重算全部有段落的文件後結束（不發事件）";
+  osint-cooccurrence-worker --rebuild  從 PostgreSQL 重算全部有段落的文件後結束（有變動的配對照常寫 cooccurrence.changed outbox）";
 
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedArgs {
@@ -117,7 +120,7 @@ async fn run(rebuild: bool) -> Result<(), String> {
         );
         println!(
             "rebuild {}：掃過 {} 份，處理 {} 份，等待（輸入未齊）{} 份，失敗 {} 份，\
-             新增配對 {}，刪除配對 {}，耗時 {:.1}s",
+             新增配對 {}，刪除配對 {}，寫入 cooccurrence.changed {} 則，耗時 {:.1}s",
             if report.interrupted {
                 "被中斷"
             } else {
@@ -129,6 +132,7 @@ async fn run(rebuild: bool) -> Result<(), String> {
             report.failed,
             report.pairs_added,
             report.pairs_removed,
+            report.events_enqueued,
             started.elapsed().as_secs_f64()
         );
         if report.failed > 0 {

@@ -283,6 +283,27 @@ async fn postgres_chunk_entity_store_contract() {
         .expect("chunk entity store：diff-replace 計數／冪等／clear／輸入檢查／分頁／對帳／CASCADE 不減計數");
 }
 
+/// ADR-016 D9 M4-2：交易內寫對應＋outbox，drop 不 commit 兩者都不存在、commit 兩者都存在。
+#[tokio::test]
+async fn postgres_chunk_entity_mapping_and_outbox_share_transaction() {
+    let (store, _dsn, _db) = connect().await;
+    storage_core::conformance::assert_chunk_entity_transactional(&store, "postgres")
+        .await
+        .expect("交易內對應＋outbox：drop 回滾兩者／commit 兩者都在／明確 rollback");
+}
+
+/// 同下面的並發測試，但每次寫入走 `begin → tx.chunk_entities() → tx.outbox() → commit`
+/// （cooccurrence-worker 的實際路徑）。
+#[tokio::test]
+async fn postgres_chunk_entity_concurrent_writers_in_tx_keep_counts_exact() {
+    let (store, _dsn, _db) = connect().await;
+    for round in 0..5 {
+        storage_core::conformance::assert_chunk_entity_concurrent_in_tx(&store, 4)
+            .await
+            .unwrap_or_else(|err| panic!("第 {round} 輪交易版並發共現寫入：{err}"));
+    }
+}
+
 /// 多個 task 同時對不同文件寫同一對、同時清同一對、同時重送同一份文件：計數必須正確且冪等。
 /// writers=4：TestDatabase 的池子是 5 條，留一條給斷言用的查詢，不讓測試卡在連線池等待。
 #[tokio::test]

@@ -29,4 +29,6 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# 共現測試要繞過 SQLite FK 刪掉 entity，模擬「配對有列但一端實體不存在」。
+sqlx = { workspace = true, features = ["sqlite"] }
 storage-sqlite = { path = "../storage-sqlite" }

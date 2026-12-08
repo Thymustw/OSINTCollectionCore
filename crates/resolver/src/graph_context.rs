@@ -212,6 +212,7 @@ mod tests {
             confidence: 1.0,
             first_seen: ts(),
             last_seen: ts(),
+            document_count: None,
         }
     }
 
@@ -277,6 +278,54 @@ mod tests {
             shared_ids,
             expected.iter().map(String::as_str).collect::<Vec<_>>()
         );
+    }
+
+    /// 共現邊（ADR-016 D9）上圖後候選結果必須完全不變。
+    ///
+    /// 菱形之外加共現邊 A–D（讓 D 變成 A 的直接鄰居，會被 `!n_a.contains` 排除）、
+    /// A–X、X–B（讓 X 進 N(A)、B 的鄰居多一個）。沒排除的話候選與 Jaccard 都會變。
+    #[tokio::test]
+    async fn cooccurrence_edges_do_not_change_candidates() {
+        let graph = MockGraphStore::new();
+        seed(
+            &graph,
+            &[1, 2, 3, 4, 5],
+            &[(1, 1, 2), (2, 1, 3), (3, 4, 2), (4, 4, 3)],
+        )
+        .await;
+        let before = check_graph_context(&graph, nid(1), 0.0)
+            .await
+            .expect("check before");
+
+        for (id, src, dst) in [(90, 1, 4), (91, 1, 5), (92, 5, 2)] {
+            let mut e = edge(id, src, dst);
+            e.relationship_type = storage_core::CO_OCCURS_WITH.into();
+            e.document_count = Some(3);
+            graph.upsert_edge(&e).await.expect("upsert co_occurs_with");
+            assert!(
+                graph.stored_edge(&e.relationship_id).is_some(),
+                "共現邊必須真的寫進去，讀不到才證明是排除生效"
+            );
+        }
+        let after = check_graph_context(&graph, nid(1), 0.0)
+            .await
+            .expect("check after");
+
+        // created_at 是 Utc::now()，比對時排除它。
+        let strip = |v: &[ResolutionCandidate]| {
+            v.iter()
+                .map(|c| {
+                    (
+                        c.entity_a_id,
+                        c.entity_b_id,
+                        c.score.to_bits(),
+                        c.evidence.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert_eq!(strip(&before), strip(&after));
     }
 
     /// A-B，B 沒有其他邊 → 沒有 2-hop 候選。

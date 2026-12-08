@@ -42,9 +42,10 @@ pub use jobs::{AUDIT_JOB_CREATE, AUDIT_JOB_DISPATCH, AUDIT_JOB_RETRY, AUDIT_JOB_
 pub use middleware::{AUDIT_AUTH_FAILED, AUDIT_AUTHZ_DENIED};
 pub use ops::{
     AUDIT_CONNECTOR_BACKOFF_RESET, AUDIT_FAILED_EVENT_REPLAY, AUDIT_JOBS_PURGE, BackendCheck,
-    BrokerCheck, CandidateBacklogSummary, ConnectorHealth, ConnectorsView, DiscoveryOpsView,
-    DlqView, GraphCheck, GraphProjectionView, LateCheck, OpsHealth, ProcessMetrics, QueueBinding,
-    QueueEntry, QueueInspector, QueueSummary,
+    BrokerCheck, CandidateBacklogSummary, ConnectorHealth, ConnectorsView, CooccurrenceCountPair,
+    CountPair, DiscoveryOpsView, DlqView, GraphCheck, GraphCountsView, GraphProjectionView,
+    LateCheck, OpsHealth, ProcessMetrics, QueueBinding, QueueEntry, QueueInspector, QueueSummary,
+    RelationshipCountPair,
 };
 pub use outbox::{
     METRIC_OUTBOX_OLDEST_AGE, METRIC_OUTBOX_PENDING, METRIC_OUTBOX_PUBLISH_FAILURES,

@@ -46,7 +46,7 @@ crates/
   chunk-worker/          段落切分服務（osint-chunk-worker）：dedup.completed → document_chunks、發 document.chunked
   chunk-embedder/        段落向量服務（osint-chunk-embedder）：document.chunked → 從 PG 重讀段落 → osint-inference → OpenSearch osint-chunks
   cooccurrence/          段落 ↔ 實體對應與共現配對規則（ADR-016 D9 M2，純計算）；docs/developer/cooccurrence.md
-  cooccurrence-worker/   段落共現服務（osint-cooccurrence-worker，D9 M3）：entity.extracted＋document.chunked 都齊才對應 → chunk_entities／entity_cooccurrences；有 --rebuild；不發事件
+  cooccurrence-worker/   段落共現服務（osint-cooccurrence-worker，D9 M3）：entity.extracted＋document.chunked 都齊才對應 → chunk_entities／entity_cooccurrences；有 --rebuild；與對應同一交易寫 cooccurrence.changed outbox（D9 M4-2）
   osint-cli/             本機唯讀查詢 CLI（osint-cli）：直連 DB/物件儲存，不經 core-api
   acceptance/            跨服務驗收測試（SPEC §26 Acceptance F、failure/recovery）。無生產程式碼
 services/

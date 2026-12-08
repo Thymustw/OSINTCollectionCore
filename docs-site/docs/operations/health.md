@@ -100,7 +100,7 @@ OpenSearch 冷開機約需 3 分鐘，比 `osint-api` 慢。這段期間：
 | `GET /api/v1/ops/queues` | 各消費者的 Kafka 消費進度（lag） |
 | `GET /api/v1/ops/dlq` | 失敗 Job 列表（`?type=` 依種類過濾；目前不設獨立 DLQ topic，失敗 Job 可用 `POST /api/v1/jobs/{id}/retry` 重試） |
 | `GET /api/v1/ops/failed-events` | 處理失敗的事件記錄 |
-| `GET /api/v1/ops/graph` | 圖投影（Neo4j）的 lag 與最近一次 rebuild 狀態 |
+| `GET /api/v1/ops/graph` | 圖投影（Neo4j）的 lag、最近一次 rebuild 狀態，以及資料庫與關聯圖的數量對帳（`counts`：實體節點、關聯、共現關係各自「資料庫應有多少／圖上實際多少／差多少」）。對帳數字查不到時 `counts` 是 `null` 並附原因，端點本身仍回 200。判讀見[疑難排解](troubleshooting.md)「關聯圖查不到東西，或數量對不上」 |
 | `GET /api/v1/ops/chunks` | 段落數與段落向量數的對帳（`missing_vectors`／`extra_vectors`／`in_sync`）。兩個數字不是同一瞬間取的，寫入進行中會跳動，穩定後才有意義；消費落後看 `/api/v1/ops/queues` 的 `chunk-embedder` 列 |
 | `GET /api/v1/ops/cooccurrence` | 段落共現的對帳：已計算的文件數、段落與實體的對應數、實體配對數，以及三個「需要重算」的訊號——`unmapped_ready_documents`（抽取與段落都完成了卻還沒計算）、`merged_entity_refs`（指向已合併實體的舊對應）、`orphan_chunk_entities`（指向已不存在段落的對應）。後兩者與「消費進度已追上但第一項仍不為 0」時，執行 `osint-cooccurrence-worker --rebuild` |
 | `GET /api/v1/ops/discovery` | Discovery 的 AI 並發上限、Candidate 各狀態數量、最近 AI Run 歷史、今天有用量的 collection |
@@ -166,9 +166,12 @@ make rebuild-index-drop    # 刪掉舊 index 後從零重建（mapping 有破壞
 ### 關聯圖
 
 ```bash
-make rebuild-graph         # 增量重建
+make rebuild-graph         # 增量重建：補上缺的關聯與共現關係，並刪掉資料庫已沒有的共現關係
 make rebuild-graph-drop    # 清空所有節點與邊後從零重建
 ```
+
+增量重建**不會刪掉**資料庫已刪除的實體與一般關聯（只有共現關係會清掉多餘的）；要清這些用 `-drop`。
+重建中途失敗或被停止時不會刪任何共現關係，重跑一次即可。
 
 也可以用 API 觸發（operator 以上）：
 

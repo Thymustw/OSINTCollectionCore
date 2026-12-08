@@ -433,6 +433,13 @@ impl TransactionalStore for SqliteEmbeddedStore {
     /// 其他連線的寫入會等到 `busy_timeout`（5 秒）後失敗。
     /// WAL 模式下讀取不受影響（讀到的是交易開始前的快照）。
     /// 所以交易要短——不要在交易裡做網路 I/O 或呼叫模型。
+    ///
+    /// 用 `BEGIN IMMEDIATE`（開頭就拿寫鎖）而不是預設的 deferred：deferred 交易「先讀後寫」在
+    /// WAL 多連線下，升級寫鎖時若別的連線已經 commit 過，會**立刻**回 SQLITE_BUSY（code 5），
+    /// busy_timeout 不涵蓋這種 snapshot 升級失敗。2026-12-08 實測（ADR-016 D9 M4-2）：
+    /// `assert_chunk_entity_concurrent_in_tx`（3 個 writer 走 `tx.chunk_entities()`）在 deferred 下
+    /// 3/3 次約 0.4 秒就回 `database is locked`；改 IMMEDIATE 後 3/3 通過。
+    /// 這個 trait 的交易都是為了「多筆寫入一起成功」，開頭拿寫鎖不會讓唯讀路徑變慢（唯讀不開交易）。
     async fn begin(&self) -> Result<Box<dyn Transaction>, StorageError> {
         if self.tx.is_some() {
             // 理由同 storage-postgres：巢狀交易的語意沒定義，先擋掉。
@@ -441,7 +448,11 @@ impl TransactionalStore for SqliteEmbeddedStore {
                 capability: "nested_transaction",
             });
         }
-        let tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_sqlx)?;
         Ok(Box::new(SqliteTransaction {
             store: SqliteEmbeddedStore {
                 pool: self.pool.clone(),
@@ -486,6 +497,10 @@ impl Transaction for SqliteTransaction {
     }
 
     fn outbox(&self) -> &dyn EventOutboxStore {
+        &self.store
+    }
+
+    fn chunk_entities(&self) -> &dyn ChunkEntityStore {
         &self.store
     }
 
@@ -4010,7 +4025,8 @@ fn sqlite_cooccurrence_row(row: &SqliteRow) -> Result<EntityCooccurrence, Storag
 }
 
 impl SqliteEmbeddedStore {
-    /// 共現寫入用的交易：已綁交易就沿用，否則自開 `BEGIN IMMEDIATE`。
+    /// 共現寫入用的交易：已綁交易就沿用（外部交易由 `begin()` 以 `BEGIN IMMEDIATE` 開，
+    /// 這裡不再 BEGIN），否則自開 `BEGIN IMMEDIATE`。
     /// deferred 交易「先讀舊配對、後寫」在 WAL 多連線下，升級寫鎖時若別的連線已寫過，
     /// 會直接回 SQLITE_BUSY（busy_timeout 不涵蓋這種 snapshot 升級失敗）；IMMEDIATE 一開始就拿寫鎖，
     /// 搶不到時才會走 busy_timeout 排隊。
@@ -4047,6 +4063,65 @@ impl SqliteEmbeddedStore {
 }
 
 /// 段落 ↔ 實體對應與共現（ADR-016 D9）。語意同 postgres 版。
+/// `GraphSourceCounts` 的 SQL（postgres／sqlite 共用）。投影條件與 graph-worker 一致，見
+/// `storage_core::GraphSourceCountsSnapshot`。
+pub(crate) const GRAPH_SOURCE_COUNTS_SQL: &str = r#"
+WITH rel AS (
+    SELECT r.source_object_id AS s, r.target_object_id AS t,
+           CASE WHEN es.merged_into IS NOT NULL OR et.merged_into IS NOT NULL THEN 1 ELSE 0 END AS touches_merged
+    FROM relationships r
+    JOIN entities es ON es.id = r.source_object_id
+    JOIN entities et ON et.id = r.target_object_id
+    WHERE r.source_object_id <> r.target_object_id
+),
+cooc AS (
+    SELECT c.entity_a AS a, c.entity_b AS b,
+           CASE WHEN ea.merged_into IS NOT NULL OR eb.merged_into IS NOT NULL THEN 1 ELSE 0 END AS merged
+    FROM entity_cooccurrences c
+    JOIN entities ea ON ea.id = c.entity_a
+    JOIN entities eb ON eb.id = c.entity_b
+)
+SELECT
+    (SELECT count(*) FROM rel),
+    (SELECT count(*) FROM rel WHERE touches_merged = 1),
+    (SELECT count(*) FROM entity_cooccurrences),
+    (SELECT count(*) FROM cooc WHERE merged = 0),
+    (SELECT count(*) FROM cooc WHERE merged = 1),
+    (SELECT count(*) FROM (
+        SELECT s AS id FROM rel
+        UNION SELECT t FROM rel
+        UNION SELECT a FROM cooc WHERE merged = 0
+        UNION SELECT b FROM cooc WHERE merged = 0
+    ) u)
+"#;
+
+#[async_trait]
+impl storage_core::GraphSourceCounts for SqliteEmbeddedStore {
+    async fn graph_source_counts(
+        &self,
+    ) -> Result<storage_core::GraphSourceCountsSnapshot, StorageError> {
+        let (rel, rel_merged, pairs, projectable, merged, nodes): (i64, i64, i64, i64, i64, i64) =
+            sqlx::query_as(GRAPH_SOURCE_COUNTS_SQL)
+                .fetch_one(self.conn().await?.as_mut())
+                .await
+                .map_err(map_sqlx)?;
+        let u = |v: i64| u64::try_from(v).unwrap_or(0);
+        let pairs = u(pairs);
+        let projectable = u(projectable);
+        let merged = u(merged);
+        Ok(storage_core::GraphSourceCountsSnapshot {
+            relationship_edges: u(rel),
+            relationship_edges_touching_merged: u(rel_merged),
+            cooccurrence_pairs: pairs,
+            cooccurrence_pairs_projectable: projectable,
+            cooccurrence_pairs_merged_endpoint: merged,
+            // 兩端 JOIN 不到的（PG 有 FK，正常 0）。
+            cooccurrence_pairs_missing_endpoint: pairs.saturating_sub(projectable + merged),
+            entity_nodes: u(nodes),
+        })
+    }
+}
+
 #[async_trait]
 impl ChunkEntityStore for SqliteEmbeddedStore {
     async fn replace_document_mapping(

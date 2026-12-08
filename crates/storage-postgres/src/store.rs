@@ -486,6 +486,10 @@ impl Transaction for PostgresTransaction {
         &self.store
     }
 
+    fn chunk_entities(&self) -> &dyn ChunkEntityStore {
+        &self.store
+    }
+
     async fn commit(self: Box<Self>) -> Result<(), StorageError> {
         (*self).into_inner()?.commit().await.map_err(map_sqlx)
     }
@@ -4043,6 +4047,65 @@ fn pg_cooccurrence_row(row: &PgRow) -> Result<EntityCooccurrence, StorageError> 
 }
 
 /// 段落 ↔ 實體對應與共現（ADR-016 D9）。SQL 只在這個 adapter 裡。
+/// `GraphSourceCounts` 的 SQL（postgres／sqlite 共用）。投影條件與 graph-worker 一致，見
+/// `storage_core::GraphSourceCountsSnapshot`。
+pub(crate) const GRAPH_SOURCE_COUNTS_SQL: &str = r#"
+WITH rel AS (
+    SELECT r.source_object_id AS s, r.target_object_id AS t,
+           CASE WHEN es.merged_into IS NOT NULL OR et.merged_into IS NOT NULL THEN 1 ELSE 0 END AS touches_merged
+    FROM relationships r
+    JOIN entities es ON es.id = r.source_object_id
+    JOIN entities et ON et.id = r.target_object_id
+    WHERE r.source_object_id <> r.target_object_id
+),
+cooc AS (
+    SELECT c.entity_a AS a, c.entity_b AS b,
+           CASE WHEN ea.merged_into IS NOT NULL OR eb.merged_into IS NOT NULL THEN 1 ELSE 0 END AS merged
+    FROM entity_cooccurrences c
+    JOIN entities ea ON ea.id = c.entity_a
+    JOIN entities eb ON eb.id = c.entity_b
+)
+SELECT
+    (SELECT count(*) FROM rel),
+    (SELECT count(*) FROM rel WHERE touches_merged = 1),
+    (SELECT count(*) FROM entity_cooccurrences),
+    (SELECT count(*) FROM cooc WHERE merged = 0),
+    (SELECT count(*) FROM cooc WHERE merged = 1),
+    (SELECT count(*) FROM (
+        SELECT s AS id FROM rel
+        UNION SELECT t FROM rel
+        UNION SELECT a FROM cooc WHERE merged = 0
+        UNION SELECT b FROM cooc WHERE merged = 0
+    ) u)
+"#;
+
+#[async_trait]
+impl storage_core::GraphSourceCounts for PostgresCanonicalStore {
+    async fn graph_source_counts(
+        &self,
+    ) -> Result<storage_core::GraphSourceCountsSnapshot, StorageError> {
+        let (rel, rel_merged, pairs, projectable, merged, nodes): (i64, i64, i64, i64, i64, i64) =
+            sqlx::query_as(GRAPH_SOURCE_COUNTS_SQL)
+                .fetch_one(self.conn().await?.as_mut())
+                .await
+                .map_err(map_sqlx)?;
+        let u = |v: i64| u64::try_from(v).unwrap_or(0);
+        let pairs = u(pairs);
+        let projectable = u(projectable);
+        let merged = u(merged);
+        Ok(storage_core::GraphSourceCountsSnapshot {
+            relationship_edges: u(rel),
+            relationship_edges_touching_merged: u(rel_merged),
+            cooccurrence_pairs: pairs,
+            cooccurrence_pairs_projectable: projectable,
+            cooccurrence_pairs_merged_endpoint: merged,
+            // 兩端 JOIN 不到的（PG 有 FK，正常 0）。
+            cooccurrence_pairs_missing_endpoint: pairs.saturating_sub(projectable + merged),
+            entity_nodes: u(nodes),
+        })
+    }
+}
+
 #[async_trait]
 impl ChunkEntityStore for PostgresCanonicalStore {
     async fn replace_document_mapping(

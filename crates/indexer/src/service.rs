@@ -662,6 +662,7 @@ impl Indexer {
             written: 0,
             failed: 0,
             last_error: None,
+            cooccurrence: None,
         };
         self.record_rebuild_status(&status).await;
 

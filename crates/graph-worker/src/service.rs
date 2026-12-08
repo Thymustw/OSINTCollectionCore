@@ -18,8 +18,9 @@ use core_observability::MetricsRegistry;
 use serde_json::Value;
 use storage_core::codec::encode_enum;
 use storage_core::{
-    GraphEdge, GraphNode, GraphStore, ProjectionCheckpoint, ProjectionStore, RebuildState,
-    RebuildStatus, RelationalStore, StorageError,
+    ChunkEntityStore, CooccurrenceEdgeStore, CooccurrenceRebuildStatus, GraphEdge, GraphNode,
+    GraphStore, ProjectionCheckpoint, ProjectionStore, RebuildState, RebuildStatus,
+    RelationalStore, StorageError, SweepState,
 };
 use uuid::Uuid;
 
@@ -162,6 +163,11 @@ impl<R, G> GraphWorker<R, G> {
     pub fn graph(&self) -> &G {
         &self.graph
     }
+
+    #[must_use]
+    pub fn metrics(&self) -> &MetricsRegistry {
+        &self.metrics
+    }
 }
 
 impl<R: RelationalStore, G: GraphStore> GraphWorker<R, G> {
@@ -179,7 +185,11 @@ impl<R: RelationalStore, G: GraphStore> GraphWorker<R, G> {
     }
 }
 
-impl<R: RelationalStore, G: GraphStore + ProjectionStore> GraphWorker<R, G> {
+impl<R, G> GraphWorker<R, G>
+where
+    R: RelationalStore + ChunkEntityStore,
+    G: GraphStore + ProjectionStore + CooccurrenceEdgeStore,
+{
     /// 把一批的進度寫進 projection checkpoint。
     ///
     /// # 失敗只 warn，不回錯
@@ -222,7 +232,7 @@ impl<R: RelationalStore, G: GraphStore + ProjectionStore> GraphWorker<R, G> {
     }
 
     /// 寫重建狀態；失敗只 warn。理由同 [`GraphWorker::record_checkpoint`]。
-    async fn record_rebuild_status(&self, status: &RebuildStatus) {
+    pub(crate) async fn record_rebuild_status(&self, status: &RebuildStatus) {
         if let Err(err) = self.graph.set_rebuild_status(status).await {
             tracing::warn!(
                 error = %err,
@@ -236,11 +246,18 @@ impl<R: RelationalStore, G: GraphStore + ProjectionStore> GraphWorker<R, G> {
 
     /// 從 PostgreSQL 全量重建 Neo4j 投影（CLAUDE.md §5：Neo4j 是可重建的 projection）。
     ///
+    /// # 兩個階段
+    ///
+    /// 1. relationships：`list_relationships` 分頁，每筆走 [`apply_relationship`]。
+    /// 2. 共現（ADR-016 D9 M4-4）：`list_cooccurrences` 分頁，每對走 M4-3 的同一支 `apply_pair`
+    ///    （帶本次 `rebuild_epoch`），成功後分批 sweep 過時 `CO_OCCURS_WITH`。
+    ///    階段 1 回 `Err` 就不進階段 2。
+    ///
     /// # 這是「補上缺的」還是「完整重建」
     ///
-    /// `drop_graph = false` 時是**補上缺的**：既有邊會被覆寫成最新內容，
-    /// 但**已經不該存在的節點／邊不會被刪掉**（例如 Entity 在 PostgreSQL 被刪除之後）。
-    /// 要真正的完整重建請用 `drop_graph = true`（呼叫 [`GraphStore::wipe`]）。
+    /// `drop_graph = false` 時，relationship 邊是**補上缺的**：既有邊會被覆寫成最新內容，
+    /// 但**已經不該存在的節點／relationship 邊不會被刪掉**（例如 Entity 在 PostgreSQL 被刪除之後）。
+    /// 共現邊則會 sweep（多餘的會被刪）。要真正的完整重建請用 `drop_graph = true`（呼叫 [`GraphStore::wipe`]）。
     ///
     /// Neo4j 沒有 OpenSearch 那種 `refresh`；重建結束不需要額外一步。
     pub async fn rebuild(
@@ -288,10 +305,36 @@ impl<R: RelationalStore, G: GraphStore + ProjectionStore> GraphWorker<R, G> {
             written: 0,
             failed: 0,
             last_error: None,
+            cooccurrence: None,
         };
         self.record_rebuild_status(&status).await;
 
-        let result = self.rebuild_pages(options, &mut status, stop).await;
+        let epoch = Uuid::now_v7();
+        let result = async {
+            let mut report = self.rebuild_pages(options, &mut status, stop).await?;
+            // 進共現階段前就把 relationship 階段的最終計數寫進 status，
+            // 否則共現階段每頁寫回的 status 會停在 relationship 最後一頁的計數。
+            status.scanned = report.scanned;
+            status.written = report.applied;
+            status.failed = report.failed;
+            match self
+                .rebuild_cooccurrence_stage(&options, epoch, &mut status, stop)
+                .await
+            {
+                Ok(cooc) => {
+                    report.cooccurrence = cooc;
+                    Ok(report)
+                }
+                Err(err) => {
+                    // 中途失敗：sweep 沒做。標 Skipped 讓 /ops/graph 看得出來。
+                    if let Some(cooc) = status.cooccurrence.as_mut() {
+                        cooc.sweep = SweepState::Skipped;
+                    }
+                    Err(err)
+                }
+            }
+        }
+        .await;
 
         status.finished_at = Some(Utc::now());
         match &result {
@@ -300,6 +343,7 @@ impl<R: RelationalStore, G: GraphStore + ProjectionStore> GraphWorker<R, G> {
                 status.scanned = report.scanned;
                 status.written = report.applied;
                 status.failed = report.failed;
+                status.cooccurrence = Some(report.cooccurrence.clone());
             }
             Err(err) => {
                 status.state = RebuildState::Failed;
@@ -475,6 +519,7 @@ impl<R: RelationalStore, G: GraphStore + ProjectionStore> GraphWorker<R, G> {
                 RebuildOptions {
                     drop_graph: false,
                     page_size: page_size.max(1),
+                    ..RebuildOptions::default()
                 },
                 stop,
             )
@@ -494,6 +539,7 @@ impl<R: RelationalStore, G: GraphStore + ProjectionStore> GraphWorker<R, G> {
                     applied = report.applied,
                     skipped_non_entity = report.skipped_non_entity,
                     failed = report.failed,
+                    cooccurrence = ?report.cooccurrence,
                     "graph_rebuild job 完成"
                 );
                 JobDispatchOutcome::Completed { job_id }
@@ -541,15 +587,23 @@ pub struct RebuildOptions {
     /// Entity 在 Postgres 被刪之後，Neo4j 裡對應的節點不會自動消失；
     /// 只有 upsert 沒有 diff-delete。要真正從零開始必須開這個。
     pub drop_graph: bool,
-    /// 一次從 PostgreSQL 取幾筆 Relationship（`RelationalStore` 夾在 1..=100）。
+    /// 一次從 PostgreSQL 取幾筆 Relationship（`RelationalStore` 夾在 1..=100）；
+    /// 共現階段的 `list_cooccurrences` 也用這個值（夾在 1..=1000）。
     pub page_size: u32,
+    /// 共現 sweep 一批最多刪幾條（夾在 1..=`COOCCURRENCE_SWEEP_BATCH_MAX`）。
+    /// 正式路徑用預設值；測試設小值驗「超過一批」。
+    pub sweep_batch: u32,
 }
+
+/// 共現 sweep 預設批次。單批是一個 Neo4j 交易，1,000 條刪除很小。
+pub const DEFAULT_SWEEP_BATCH: u32 = 1_000;
 
 impl Default for RebuildOptions {
     fn default() -> Self {
         Self {
             drop_graph: false,
             page_size: 100,
+            sweep_batch: DEFAULT_SWEEP_BATCH,
         }
     }
 }
@@ -565,6 +619,8 @@ pub struct RebuildReport {
     pub skipped_non_entity: u64,
     /// 寫入失敗的筆數。
     pub failed: u64,
+    /// 共現階段（ADR-016 D9 M4-4）。上面四個欄位只算 relationship 階段。
+    pub cooccurrence: CooccurrenceRebuildStatus,
 }
 
 /// 解析 `relationship.changed` payload。
@@ -682,7 +738,7 @@ pub async fn apply_relationship<R: RelationalStore, G: GraphStore>(
     })
 }
 
-fn graph_node(entity: &Entity) -> Result<GraphNode, GraphWorkerError> {
+pub(crate) fn graph_node(entity: &Entity) -> Result<GraphNode, GraphWorkerError> {
     Ok(GraphNode {
         entity_id: entity.id,
         // 用 serde 的 snake_case，與寫進資料庫、API 請求是同一套。
@@ -702,6 +758,8 @@ fn graph_edge(rel: &Relationship) -> Result<GraphEdge, GraphWorkerError> {
         confidence: rel.confidence,
         first_seen: rel.first_seen,
         last_seen: rel.last_seen,
+        // canonical relationship 沒有共現權重；共現邊由 crate::cooccurrence 另外寫。
+        document_count: None,
     })
 }
 
@@ -1174,6 +1232,7 @@ mod tests {
                 RebuildOptions {
                     drop_graph: false,
                     page_size: 1,
+                    ..RebuildOptions::default()
                 },
                 Some(&stop),
             )

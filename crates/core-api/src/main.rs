@@ -172,6 +172,10 @@ async fn run() -> Result<(), String> {
                     store: Arc::new(neo4j.clone())
                         as Arc<dyn storage_core::ProjectionStore + Send + Sync>,
                     projection: cfg.graph_worker.projection.clone(),
+                    counts: Some(Arc::new(neo4j.clone())
+                        as Arc<dyn storage_core::GraphProjectionCounts + Send + Sync>),
+                    source: Some(Arc::new(store.clone())
+                        as Arc<dyn storage_core::GraphSourceCounts + Send + Sync>),
                 }));
                 let resolver = Arc::new(GraphContextResolver::new(store.clone(), neo4j));
                 (Some(resolver), Some(graph), graph_projection)
@@ -580,12 +584,17 @@ fn queue_bindings(cfg: &AppConfig) -> Vec<QueueBinding> {
             group: cfg.embedding_worker.consumer_group.clone(),
             topic: core_events::EventTopic::EntityExtracted.as_str(),
         },
-        // graph-worker 同一個 group 訂兩個 topic（`crates/graph-worker/src/main.rs`），
-        // lag 是按 (group, topic) 算的，所以拆兩筆。
+        // graph-worker 同一個 group 訂三個 topic（`crates/graph-worker/src/main.rs`），
+        // lag 是按 (group, topic) 算的，所以拆三筆。
         QueueBinding {
             service: "graph-worker",
             group: cfg.graph_worker.consumer_group.clone(),
             topic: core_events::EventTopic::RelationshipChanged.as_str(),
+        },
+        QueueBinding {
+            service: "graph-worker",
+            group: cfg.graph_worker.consumer_group.clone(),
+            topic: core_events::EventTopic::CooccurrenceChanged.as_str(),
         },
         QueueBinding {
             service: "graph-worker",

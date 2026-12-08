@@ -17,7 +17,8 @@ pub use kafka::{EventConsumer, EventProducer};
 pub use lag::{GroupLag, GroupLagProbe, PartitionLag};
 pub use namespace::TopicNamespace;
 pub use payloads::{
-    AiCompleted, AiFailed, AiRequested, CandidateLifecycle, DiscoveryCompleted, SeedCreated,
+    AiCompleted, AiFailed, AiRequested, COOCCURRENCE_CHANGED_MAX_PAIRS, CandidateLifecycle,
+    CooccurrenceChanged, DiscoveryCompleted, SeedCreated, cooccurrence_changed_part_count,
     partition_key, to_payload_value,
 };
 #[cfg(feature = "test-support")]

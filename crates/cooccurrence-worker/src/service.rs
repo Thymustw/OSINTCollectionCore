@@ -20,19 +20,26 @@
 //! 不用 provenance claim 做冪等：`replace_document_mapping` 本身是 diff-replace，同一份輸入
 //! 重送 delta 全空、計數不變。兩則事件都到、或 rebuild 重跑，都只會算出同一個結果。
 //!
-//! # 不發事件
+//! # `cooccurrence.changed`（ADR-016 D9 M4-2，裁決 D9-8）
 //!
-//! 投影（`cooccurrence.changed` → Neo4j）是 M4。這裡把 [`storage_core::MappingDelta`] 放在
-//! [`MapOutcome::Mapped`] 回傳，M4 再接上發送。
+//! 開交易 → `tx.chunk_entities().replace_document_mapping` → 依 delta 的
+//! [`storage_core::MappingDelta::changed_pairs`] 寫 0..N 列 outbox（每則最多
+//! [`core_events::COOCCURRENCE_CHANGED_MAX_PAIRS`] 對）→ commit。任一步失敗整個回滾：
+//! 不會有「計數改了但沒通知投影」或「通知了但計數沒改」。delta 為空（重送）不寫 outbox。
+//! 郵差在 `osint-api` 背景任務；消費者是 M4-3 graph-worker（未完成）。
 
 use std::collections::BTreeSet;
 use std::time::Instant;
 
 use chrono::Utc;
 use cooccurrence::{MapperConfig, MappingInputs, Mention, map_document};
+use core_events::{CooccurrenceChanged, to_payload_value};
 use core_observability::MetricsRegistry;
 use serde_json::Value;
-use storage_core::{ChunkEntityStore, ChunkStore, MappingDelta, RelationalStore};
+use storage_core::{
+    CanonicalWriteStore, ChunkEntityStore, ChunkStore, MappingDelta, OutboxEvent, RelationalStore,
+    StorageError, Transaction,
+};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -52,6 +59,11 @@ pub const METRIC_FAILED: &str = "osint_cooccurrence_worker_documents_failed_tota
 pub const METRIC_PAIRS_ADDED: &str = "osint_cooccurrence_worker_pairs_added_total";
 pub const METRIC_PAIRS_REMOVED: &str = "osint_cooccurrence_worker_pairs_removed_total";
 pub const METRIC_SKIPPED_CHUNKS: &str = "osint_cooccurrence_worker_skipped_chunks_total";
+/// 寫進 outbox 的 `cooccurrence.changed` 則數（一份文件可能切成多則）。
+pub const METRIC_EVENTS_ENQUEUED: &str = "osint_cooccurrence_worker_events_enqueued_total";
+
+/// outbox 列的 `source_service`。
+pub const SOURCE_SERVICE: &str = "cooccurrence-worker";
 
 /// 為什麼還不能對應。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,10 +77,12 @@ pub enum WaitingReason {
 /// 單份文件的處理結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapOutcome {
-    /// 已寫入對應。`delta` 為空代表結果與上次相同（重送）。M4 用 `delta` 發 `cooccurrence.changed`。
+    /// 已寫入對應。`delta` 為空代表結果與上次相同（重送），此時 `events_enqueued == 0`。
     Mapped {
         document_id: Uuid,
         delta: MappingDelta,
+        /// 與對應同一交易寫進 outbox 的 `cooccurrence.changed` 則數。
+        events_enqueued: usize,
         chunk_entities: usize,
         pairs: usize,
         skipped_chunks: u32,
@@ -98,6 +112,8 @@ pub struct RebuildReport {
     pub failed: u64,
     pub pairs_added: u64,
     pub pairs_removed: u64,
+    /// 寫進 outbox 的 `cooccurrence.changed` 則數。
+    pub events_enqueued: u64,
     /// 收到停止訊號而提前結束。
     pub interrupted: bool,
 }
@@ -110,7 +126,7 @@ pub struct CooccurrenceWorker<S> {
 
 impl<S> CooccurrenceWorker<S>
 where
-    S: RelationalStore + ChunkStore + ChunkEntityStore + Clone + 'static,
+    S: RelationalStore + ChunkStore + ChunkEntityStore + CanonicalWriteStore + Clone + 'static,
 {
     pub fn new(store: S, config: MapperConfig, metrics: MetricsRegistry) -> Result<Self, String> {
         if config.max_entities_per_chunk == 0 {
@@ -163,9 +179,12 @@ where
             Ok(MapOutcome::Mapped {
                 delta,
                 skipped_chunks,
+                events_enqueued,
                 ..
             }) => {
                 self.metrics.inc(METRIC_MAPPED, 1);
+                self.metrics
+                    .inc(METRIC_EVENTS_ENQUEUED, *events_enqueued as u64);
                 self.metrics
                     .inc(METRIC_PAIRS_ADDED, delta.pairs_added.len() as u64);
                 self.metrics
@@ -238,7 +257,7 @@ where
         let chunk_entities = mapping.entities.len();
         let pairs = mapping.pairs.len();
         let skipped_chunks = mapping.state.skipped_chunks;
-        let delta = self.store.replace_document_mapping(&mapping).await?;
+        let (delta, events_enqueued) = self.write_mapping_with_outbox(&mapping).await?;
         if report.unmapped_mentions > 0 {
             // 抽取掃描範圍（max_scan_bytes）與段落範圍（max_source_bytes）不同，或段落過時。
             tracing::debug!(
@@ -256,16 +275,43 @@ where
             skipped_chunks,
             pairs_added = delta.pairs_added.len(),
             pairs_removed = delta.pairs_removed.len(),
+            events_enqueued,
             excluded_same_offset = report.excluded_same_offset,
             "段落實體對應已寫入"
         );
         Ok(MapOutcome::Mapped {
             document_id,
             delta,
+            events_enqueued,
             chunk_entities,
             pairs,
             skipped_chunks,
         })
+    }
+
+    /// 同一交易：寫對應 → 依 delta 寫 0..N 列 `cooccurrence.changed` outbox → commit。
+    /// 任一步失敗就明確回滾並回錯（呼叫端走既有 failed_events 流程）。回傳 (delta, 寫入則數)。
+    async fn write_mapping_with_outbox(
+        &self,
+        mapping: &storage_core::DocumentMapping,
+    ) -> Result<(MappingDelta, usize), CooccurrenceWorkerError> {
+        let tx = self.store.begin().await?;
+        match enqueue_in_tx(tx.as_ref(), mapping).await {
+            Ok(result) => {
+                tx.commit().await?;
+                Ok(result)
+            }
+            Err(err) => {
+                if let Err(rollback_err) = tx.rollback().await {
+                    tracing::warn!(
+                        document_id = %mapping.document_id,
+                        error = %rollback_err,
+                        "對應交易回滾失敗（連線歸還時仍會回滾）"
+                    );
+                }
+                Err(err)
+            }
+        }
     }
 
     /// 掃全部有段落的文件（`list_chunked_document_ids` keyset 分頁），逐份做同樣流程。
@@ -298,8 +344,13 @@ where
                 }
                 report.scanned += 1;
                 match self.map_document_id(document_id).await {
-                    Ok(MapOutcome::Mapped { delta, .. }) => {
+                    Ok(MapOutcome::Mapped {
+                        delta,
+                        events_enqueued,
+                        ..
+                    }) => {
                         report.mapped += 1;
+                        report.events_enqueued += events_enqueued as u64;
                         report.pairs_added += delta.pairs_added.len() as u64;
                         report.pairs_removed += delta.pairs_removed.len() as u64;
                     }
@@ -322,6 +373,38 @@ where
     }
 }
 
+/// 交易內的兩步：寫對應、依 delta 寫 outbox。拆出來讓 commit／rollback 只寫一次。
+async fn enqueue_in_tx(
+    tx: &dyn Transaction,
+    mapping: &storage_core::DocumentMapping,
+) -> Result<(MappingDelta, usize), CooccurrenceWorkerError> {
+    let delta = tx
+        .chunk_entities()
+        .replace_document_mapping(mapping)
+        .await?;
+    let messages = CooccurrenceChanged::split(
+        mapping.document_id,
+        delta.changed_pairs().into_iter().map(|p| (p.a(), p.b())),
+    );
+    for message in &messages {
+        let payload = to_payload_value(message).map_err(|err| {
+            CooccurrenceWorkerError::Storage(StorageError::Unknown {
+                backend: "cooccurrence-worker",
+                message: format!("序列化 cooccurrence.changed payload 失敗：{err}"),
+            })
+        })?;
+        let event = OutboxEvent::pending(
+            CooccurrenceChanged::topic().as_str(),
+            message.partition_key(),
+            Some(mapping.document_id),
+            payload,
+            SOURCE_SERVICE,
+        );
+        tx.outbox().enqueue_outbox(&event).await?;
+    }
+    Ok((delta, messages.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +424,7 @@ mod tests {
             METRIC_PAIRS_ADDED,
             METRIC_PAIRS_REMOVED,
             METRIC_SKIPPED_CHUNKS,
+            METRIC_EVENTS_ENQUEUED,
         ] {
             assert!(
                 name.starts_with("osint_cooccurrence_worker_")

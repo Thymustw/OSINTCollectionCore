@@ -432,6 +432,7 @@ mod tests {
             confidence: 1.0,
             first_seen: ts(),
             last_seen: ts(),
+            document_count: None,
         }
     }
 
@@ -478,6 +479,44 @@ mod tests {
         assert_eq!(evidence.candidate_id, candidate.id);
         assert_eq!(evidence.entity_id, Some(nid(2)));
         assert!(evidence.reason.contains("graph_expansion"));
+    }
+
+    /// 共現邊（ADR-016 D9）上圖後，graph expansion 的候選必須完全不變：
+    /// 只靠共現邊連上的 C 不能變成候選。
+    #[tokio::test]
+    async fn cooccurrence_edges_do_not_change_candidates() {
+        let graph = MockGraphStore::new();
+        graph.upsert_node(&node(1, "A")).await.unwrap();
+        graph.upsert_node(&node(2, "B")).await.unwrap();
+        graph.upsert_node(&node(3, "C")).await.unwrap();
+        graph.upsert_edge(&edge(1, 1, 2)).await.unwrap();
+        let source = entity(1, "A");
+        let values = |pairs: &[(Candidate, CandidateEvidence)]| {
+            let mut v: Vec<(String, Option<EntityId>)> = pairs
+                .iter()
+                .map(|(c, e)| (c.value.clone(), e.entity_id))
+                .collect();
+            v.sort();
+            v
+        };
+        let before = graph_expansion(&graph, &source, None, 0, 3, None)
+            .await
+            .expect("before");
+
+        let mut co = edge(90, 1, 3);
+        co.relationship_type = storage_core::CO_OCCURS_WITH.into();
+        co.document_count = Some(5);
+        graph.upsert_edge(&co).await.unwrap();
+        assert!(
+            graph.stored_edge(&co.relationship_id).is_some(),
+            "共現邊必須真的寫進去，讀不到才證明是排除生效"
+        );
+        let after = graph_expansion(&graph, &source, None, 0, 3, None)
+            .await
+            .expect("after");
+
+        assert_eq!(values(&before), vec![("B".to_string(), Some(nid(2)))]);
+        assert_eq!(values(&before), values(&after));
     }
 
     #[tokio::test]

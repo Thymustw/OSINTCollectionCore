@@ -9,6 +9,7 @@ pub mod codec;
 pub mod conformance;
 pub mod cooccurrence;
 pub mod error;
+pub mod graph_projection;
 pub mod health;
 pub mod mock;
 pub mod outbox;
@@ -26,13 +27,19 @@ pub use cooccurrence::{
     MappingDelta, MappingState, pair_set_diff, validate_mapping,
 };
 pub use error::StorageError;
+pub use graph_projection::{
+    COOCCURRENCE_SWEEP_BATCH_MAX, CooccurrenceEdgeStore, CooccurrenceRebuildStatus,
+    GraphProjectionCounts, GraphProjectionCountsSnapshot, GraphSourceCounts,
+    GraphSourceCountsSnapshot, SweepState, clamp_sweep_batch,
+};
 pub use health::{HealthProvider, StorageHealth};
 #[cfg(feature = "test-support")]
 pub use outbox::EventOutboxTestSupport;
 pub use outbox::{EventOutboxStore, OUTBOX_CLAIM_LIMIT_MAX, OutboxEvent, clamp_outbox_limit};
 pub use source_text::{chunk_source_text, truncate_on_char_boundary};
 pub use traits::{
-    BudgetConsumption, BulkFailure, BulkIndexResult, CandidateDiscoveryOutcome, CanonicalStore,
+    BudgetConsumption, BulkFailure, BulkIndexResult, CO_OCCURS_WITH, CO_OCCURS_WITH_GRAPH_TYPE,
+    COOCCURRENCE_QUERY_DISABLED_MESSAGE, CandidateDiscoveryOutcome, CanonicalStore,
     CanonicalWriteStore, CheckpointUpdate, CollectionDailyUsage, ConnectorRunStateUpdate,
     DailyUsage, EMBEDDING_CACHE_KEY_PREFIX, EmbeddedStore, EmbeddingKind, EmbeddingModelRef,
     EmbeddingProvider, EmbeddingRequest, EmbeddingVector, GraphEdge, GraphNode, GraphPath,
@@ -41,5 +48,6 @@ pub use traits::{
     RECLAIM_ORPHAN_COLLECT_JOB_ERROR, RECLAIM_ORPHAN_JOB_ERROR, RebuildState, RebuildStatus,
     RelationalStore, SearchDocument, SearchField, SearchFilter, SearchHit, SearchHits, SearchQuery,
     SearchStore, SimhashCandidate, SortField, StructuredSearch, Transaction, TransactionalStore,
-    VectorSearch, embedding_cache_key, embedding_content_hash, merge_json_objects,
+    VectorSearch, embedding_cache_key, embedding_content_hash, is_cooccurrence_relationship_type,
+    merge_json_objects, reject_cooccurrence_filter,
 };

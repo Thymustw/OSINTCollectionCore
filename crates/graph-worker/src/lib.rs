@@ -23,10 +23,21 @@
 //! `GraphStore` 沒有 bulk API。indexer 那套 `BatchController` 在這裡沒有意義——
 //! 一則事件處理完就可以決定要不要 commit offset。
 
+//!
+//! # 共現邊（ADR-016 D9 M4-3）
+//!
+//! 另訂 `cooccurrence.changed`，見 [`cooccurrence`]：同樣回 PostgreSQL 讀當下值，
+//! 寫／刪 `CO_OCCURS_WITH` 邊。
+
+pub mod cooccurrence;
 mod error;
 mod health;
 pub mod service;
 
+pub use cooccurrence::{
+    COOCCURRENCE_EDGE_NAMESPACE, CooccurrenceReport, apply_cooccurrence_changed,
+    cooccurrence_relationship_id, parse_cooccurrence_changed,
+};
 pub use error::GraphWorkerError;
 pub use health::serve as serve_health;
 pub use service::{

@@ -169,6 +169,12 @@ collector 排程。沒有 `schedule` 的連接器目前不會被執行（沒有�
 | `GET` | `/api/v1/graph/path` | viewer | 查詢兩個實體之間的最短路徑 |
 | `POST` | `/api/v1/graph/rebuild` | operator | 觸發關聯圖從 PostgreSQL 重建 |
 
+四個查詢端點的 `relationship_types` 若包含 `co_occurs_with`（段落共現）會回 **400**：共現關係尚未開放查詢。
+查詢結果也不會出現這種關係。
+
+回應中的邊（`edges`）可能出現選填欄位 `document_count`（共現關係的文件數）。目前查詢不會回傳共現關係，
+所以實際上不會出現；用戶端應容許未知的選填欄位。
+
 ---
 
 ## 時間軸
@@ -274,7 +280,7 @@ collector 排程。沒有 `schedule` 的連接器目前不會被執行（沒有�
 | `POST` | `/api/v1/ops/jobs/purge` | admin | 清除已結束的 Job。`{}` 套用 `[retention.jobs]`；自訂需同時給 `job_type`、`statuses`、`older_than_days`。`dry_run` 只計數。非終態回 422 |
 | `GET` | `/api/v1/ops/failed-events` | viewer | 處理失敗的事件記錄 |
 | `POST` | `/api/v1/ops/failed-events/{id}/replay` | operator | 重送指定的失敗事件 |
-| `GET` | `/api/v1/ops/graph` | viewer | 圖投影 lag 與最近 rebuild 狀態 |
+| `GET` | `/api/v1/ops/graph` | viewer | 圖投影 lag、最近 rebuild 狀態與資料庫↔關聯圖數量對帳（`counts`） |
 | `GET` | `/api/v1/ops/chunks` | viewer | 段落數與段落向量數的對帳（缺幾筆、多幾筆、是否一致）。沒接 PostgreSQL 或 OpenSearch 回 503 |
 | `GET` | `/api/v1/ops/cooccurrence` | viewer | 段落共現的對帳（已計算文件數、對應數、配對數、待重算的訊號）。沒接 PostgreSQL 回 503 |
 | `GET` | `/api/v1/ops/discovery` | viewer | Discovery AI 並發設定、Candidate 各狀態統計、今天有用量的 collection、`event_outbox_pending`（待送事件列數） |

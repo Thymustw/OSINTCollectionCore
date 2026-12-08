@@ -218,6 +218,12 @@ curl -s "$API/graph/path?from=$URL_ID&to=$DOMAIN_ID" \
 !!! warning "`time_from` 與 `time_to` 必須成對"
     只給其中一個會回傳 400 錯誤。兩個都不給等同「不限時間範圍」。
 
+!!! warning "`co_occurs_with`（段落共現）目前不能查詢"
+    `relationship_types` 含 `co_occurs_with` 時回傳 400，訊息會說明共現關係尚未開放查詢。
+    `POST /graph/query` 的 `options.relationship_types` 也一樣。
+    共現關係已開始寫進圖，但所有圖查詢的結果都**不會**包含它，行為與上圖前相同。
+    詳見[目前的限制](../architecture/limitations.md#共現關係還不能在關聯圖上查詢)。
+
 範例——只看 `domain` 型別的 1-hop 鄰居：
 
 ```bash
