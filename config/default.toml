@@ -256,6 +256,12 @@ max_field_bytes = 65536
 max_depth = 32
 max_columns = 512
 
+# 參考名單匯入上限（POST /api/v1/admin/reference-lists/{name}/versions，ADR-018 M-b）。
+# 跟 [http].request_body_limit_bytes 是兩條獨立界線（同 [stix]）。body 是 osint-cli 解析後的 JSON。
+# 單次 entry 數上限 200,000 是程式常數（storage_core::REFERENCE_ENTRIES_PER_IMPORT_MAX）。
+[reference_lists]
+max_import_bytes = 67108864
+
 # STIX 2.1 匯入／匯出上限（POST /api/v1/import/stix、POST /api/v1/export/stix）。
 # 跟 [http].request_body_limit_bytes 是兩條獨立界線：一般 API body 維持 1 MiB，
 # STIX bundle 另外給 50 MiB，不放寬其他路由。

@@ -51,6 +51,7 @@ fn read_paths() -> Vec<String> {
         "/api/v1/events".into(),
         format!("/api/v1/events/{id}"),
         format!("/api/v1/raw/{id}"),
+        "/api/v1/reference-lists".into(),
         "/api/v1/ops/health".into(),
         "/api/v1/ops/metrics".into(),
         "/api/v1/ops/connectors".into(),

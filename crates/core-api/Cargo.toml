@@ -34,6 +34,8 @@ import-format = { workspace = true }
 indexer = { path = "../indexer" }
 hex = { workspace = true }
 merge = { workspace = true }
+# 參考名單 key 的 t2s 轉換表要在啟動時載入（name_lexicon::init）。
+name-lexicon = { workspace = true }
 # GET /api/v1/ops/metrics 的 Disk 指標（statvfs）。見 src/ops.rs 的 disk_usage。
 libc = { workspace = true }
 # GET /api/v1/ops/health 的 `neo4j` 探針仍走 HTTP 7474（見 `GraphCheck`）。

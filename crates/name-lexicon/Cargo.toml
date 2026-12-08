@@ -1,0 +1,13 @@
+[package]
+name = "name-lexicon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "名稱正規化與名單比對純函式庫（ADR-018 M-b、ADR-016 D9 M5）：比對 key 正規化、OpenCC t2s、保 offset 的一對一字元摺疊、拉丁字邊界、Aho-Corasick LeftmostLongest。無 I/O"
+
+[dependencies]
+aho-corasick = { workspace = true }
+ferrous-opencc = { workspace = true }
+thiserror = { workspace = true }

@@ -144,6 +144,8 @@ Cargo.toml 與 deny/audit 面，而且要各自維護一份連線池與 `map_sql
 | `auth.failed` | `auth` | 每一次 401 |
 | `authz.denied` | `auth` | 每一次 403 |
 | `stix.import` | `stix` | 成功與失敗都寫 |
+| `reference_list.import` | `reference_list` | `POST /admin/reference-lists/{name}/versions`（admin）。成功（含 `result: unchanged`）與失敗都寫；metadata 含 `list`／`version`／`source_sha256`／`entry_count`／`alias_count`／`aliases_truncated`／`previous_active_version`／`bytes`（ADR-018 M-b） |
+| `reference_list.activate` | `reference_list` | `POST /admin/reference-lists/{name}/activate`（admin）。成功與失敗都寫；metadata 含 `list`／`version`／`previous_active_version` |
 | `stix.export` | `stix` | 成功與失敗都寫 |
 | `connector.ssrf.allowlist` | `source` | 每次因白名單放行的請求 |
 

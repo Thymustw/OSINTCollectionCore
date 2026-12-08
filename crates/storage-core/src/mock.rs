@@ -1506,6 +1506,352 @@ impl KeyValueStore for MockKeyValueStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// MockReferenceListStore（ADR-018 M-b）
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Clone)]
+struct ReferenceInner {
+    lists: Vec<crate::reference_list::ReferenceList>,
+    versions: Vec<crate::reference_list::ReferenceListVersion>,
+    entries: Vec<crate::reference_list::ReferenceEntry>,
+    aliases: Vec<crate::reference_list::ReferenceAlias>,
+}
+
+/// 記憶體版名單儲存。給 core-api／resolver（M-c）的上層測試用，語意同 postgres／sqlite adapter，
+/// 並跑同一套 conformance（`assert_reference_list_store`）。
+///
+/// 交易語意用「複製整份狀態 → 在副本上套用 → 全部成功才換回」模擬：失敗時原狀態完全不變。
+/// DB 的 UNIQUE（同版本 `external_id`、同 list `version` 標籤）在這裡用程式檢查模擬，回 `Conflict`。
+#[derive(Clone, Default)]
+pub struct MockReferenceListStore {
+    inner: Arc<Mutex<ReferenceInner>>,
+}
+
+impl MockReferenceListStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ReferenceInner>, StorageError> {
+        self.inner.lock().map_err(|_| StorageError::Unknown {
+            backend: "mock",
+            message: "MockReferenceListStore 鎖中毒".into(),
+        })
+    }
+}
+
+fn mock_switch_active(
+    state: &mut ReferenceInner,
+    list_id: uuid::Uuid,
+    version_id: uuid::Uuid,
+) -> Option<String> {
+    let mut previous = None;
+    for v in &mut state.versions {
+        if v.list_id == list_id && v.active && v.id != version_id {
+            v.active = false;
+            previous = Some(v.version.clone());
+        }
+    }
+    for v in &mut state.versions {
+        if v.id == version_id {
+            v.active = true;
+        }
+    }
+    previous
+}
+
+#[async_trait]
+impl crate::reference_list::ReferenceListStore for MockReferenceListStore {
+    async fn import_version(
+        &self,
+        list: &crate::reference_list::ReferenceListMeta,
+        version: &crate::reference_list::ReferenceVersionMeta,
+        entries: &[crate::reference_list::ReferenceEntryInput],
+    ) -> Result<crate::reference_list::ImportReport, StorageError> {
+        use crate::reference_list::{
+            ImportOutcome, ImportReport, ReferenceAlias, ReferenceEntry, ReferenceList,
+            ReferenceListVersion, prepare_reference_import, validate_reference_import,
+        };
+        validate_reference_import(list, version, entries)?;
+        let mut guard = self.lock()?;
+        let mut state = guard.clone();
+        let now = Utc::now();
+        let list_row = match state.lists.iter().find(|l| l.name == list.name) {
+            Some(l) => l.clone(),
+            None => {
+                let l = ReferenceList {
+                    id: uuid::Uuid::now_v7(),
+                    name: list.name.clone(),
+                    source_url: list.source_url.clone(),
+                    license: list.license.clone(),
+                    attribution: list.attribution.clone(),
+                    created_at: now,
+                    updated_at: now,
+                };
+                state.lists.push(l.clone());
+                l
+            }
+        };
+        if let Some(v) = state
+            .versions
+            .iter()
+            .find(|v| v.list_id == list_row.id && v.source_sha256 == version.source_sha256)
+        {
+            let report = ImportReport {
+                outcome: ImportOutcome::Unchanged,
+                list_id: list_row.id,
+                list_name: list_row.name.clone(),
+                version_id: v.id,
+                version: v.version.clone(),
+                source_sha256: v.source_sha256.clone(),
+                entry_count: v.entry_count,
+                alias_count: v.alias_count,
+                aliases_truncated: v.aliases_truncated,
+                aliases_merged: 0,
+                aliases_dropped_empty: 0,
+                active: v.active,
+                previous_active_version: None,
+            };
+            *guard = state;
+            return Ok(report);
+        }
+        if state
+            .versions
+            .iter()
+            .any(|v| v.list_id == list_row.id && v.version == version.version)
+        {
+            return Err(StorageError::Conflict {
+                message: format!("名單 `{}` 已有版本 `{}`", list.name, version.version),
+            });
+        }
+        for l in &mut state.lists {
+            if l.id == list_row.id {
+                l.source_url.clone_from(&list.source_url);
+                l.license.clone_from(&list.license);
+                l.attribution.clone_from(&list.attribution);
+                l.updated_at = now;
+            }
+        }
+        let prepared = prepare_reference_import(entries);
+        let version_id = uuid::Uuid::now_v7();
+        let mut seen = HashSet::new();
+        for e in &prepared.entries {
+            if !seen.insert(e.external_id.clone()) {
+                // guard 不動 → 等同回滾。
+                return Err(StorageError::Conflict {
+                    message: format!("external_id `{}` 重複", e.external_id),
+                });
+            }
+            let entry_id = uuid::Uuid::now_v7();
+            state.entries.push(ReferenceEntry {
+                id: entry_id,
+                version_id,
+                external_id: e.external_id.clone(),
+                entity_type: e.entity_type,
+                canonical_name: e.canonical_name.clone(),
+            });
+            for a in &e.aliases {
+                state.aliases.push(ReferenceAlias {
+                    entry_id,
+                    alias: a.alias().to_string(),
+                    lang: a.lang().map(str::to_string),
+                    normalized_key: a.normalized_key().to_string(),
+                });
+            }
+        }
+        state.versions.push(ReferenceListVersion {
+            id: version_id,
+            list_id: list_row.id,
+            version: version.version.clone(),
+            fetched_at: version.fetched_at,
+            source_sha256: version.source_sha256.clone(),
+            key_normalizer: name_lexicon::KEY_NORMALIZER_VERSION.into(),
+            entry_count: prepared.entries.len() as u64,
+            alias_count: prepared.alias_count,
+            aliases_truncated: prepared.aliases_truncated,
+            active: false,
+            imported_at: now,
+            imported_by: version.imported_by.clone(),
+        });
+        let previous = mock_switch_active(&mut state, list_row.id, version_id);
+        *guard = state;
+        Ok(ImportReport {
+            outcome: ImportOutcome::Imported,
+            list_id: list_row.id,
+            list_name: list_row.name,
+            version_id,
+            version: version.version.clone(),
+            source_sha256: version.source_sha256.clone(),
+            entry_count: prepared.entries.len() as u64,
+            alias_count: prepared.alias_count,
+            aliases_truncated: prepared.aliases_truncated,
+            aliases_merged: prepared.aliases_merged,
+            aliases_dropped_empty: prepared.aliases_dropped_empty,
+            active: true,
+            previous_active_version: previous,
+        })
+    }
+
+    async fn activate_version(
+        &self,
+        list_name: &str,
+        version: &str,
+    ) -> Result<crate::reference_list::ActivateReport, StorageError> {
+        let mut guard = self.lock()?;
+        let list = guard
+            .lists
+            .iter()
+            .find(|l| l.name == list_name)
+            .cloned()
+            .ok_or_else(|| StorageError::NotFound {
+                message: format!("名單 `{list_name}` 不存在"),
+            })?;
+        let target = guard
+            .versions
+            .iter()
+            .find(|v| v.list_id == list.id && v.version == version)
+            .cloned()
+            .ok_or_else(|| StorageError::NotFound {
+                message: format!("名單 `{list_name}` 沒有版本 `{version}`"),
+            })?;
+        let previous = if target.active {
+            None
+        } else {
+            mock_switch_active(&mut guard, list.id, target.id)
+        };
+        let activated = guard
+            .versions
+            .iter()
+            .find(|v| v.id == target.id)
+            .cloned()
+            .unwrap_or(target);
+        Ok(crate::reference_list::ActivateReport {
+            list_name: list.name,
+            activated,
+            previous_active_version: previous,
+        })
+    }
+
+    async fn find_entries_by_normalized_key(
+        &self,
+        key: &str,
+        entity_type: Option<core_model::EntityType>,
+        limit: u32,
+    ) -> Result<Vec<crate::reference_list::ReferenceMatch>, StorageError> {
+        use crate::reference_list::{REFERENCE_FIND_LIMIT_MAX, ReferenceMatch};
+        if key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.lock()?;
+        let mut out: Vec<ReferenceMatch> = Vec::new();
+        for alias in guard.aliases.iter().filter(|a| a.normalized_key == key) {
+            let Some(entry) = guard.entries.iter().find(|e| e.id == alias.entry_id) else {
+                continue;
+            };
+            if entity_type.is_some_and(|t| t != entry.entity_type) {
+                continue;
+            }
+            let Some(version) = guard
+                .versions
+                .iter()
+                .find(|v| v.id == entry.version_id && v.active)
+            else {
+                continue;
+            };
+            let Some(list) = guard.lists.iter().find(|l| l.id == version.list_id) else {
+                continue;
+            };
+            let mut aliases: Vec<_> = guard
+                .aliases
+                .iter()
+                .filter(|a| a.entry_id == entry.id)
+                .cloned()
+                .collect();
+            aliases.sort_by(|a, b| a.normalized_key.cmp(&b.normalized_key));
+            out.push(ReferenceMatch {
+                entry: entry.clone(),
+                aliases,
+                list: list.clone(),
+                version: version.clone(),
+            });
+        }
+        out.sort_by(|a, b| {
+            (a.list.name.as_str(), a.entry.external_id.as_str())
+                .cmp(&(b.list.name.as_str(), b.entry.external_id.as_str()))
+        });
+        out.truncate(limit.clamp(1, REFERENCE_FIND_LIMIT_MAX) as usize);
+        Ok(out)
+    }
+
+    async fn list_reference_lists(
+        &self,
+    ) -> Result<Vec<crate::reference_list::ReferenceListInfo>, StorageError> {
+        let guard = self.lock()?;
+        let mut out: Vec<_> = guard
+            .lists
+            .iter()
+            .map(|l| crate::reference_list::ReferenceListInfo {
+                list: l.clone(),
+                active_version: guard
+                    .versions
+                    .iter()
+                    .find(|v| v.list_id == l.id && v.active)
+                    .cloned(),
+                version_count: guard.versions.iter().filter(|v| v.list_id == l.id).count() as u64,
+            })
+            .collect();
+        out.sort_by(|a, b| a.list.name.cmp(&b.list.name));
+        Ok(out)
+    }
+
+    async fn list_reference_versions(
+        &self,
+        list_name: &str,
+        limit: u32,
+    ) -> Result<Vec<crate::reference_list::ReferenceListVersion>, StorageError> {
+        let guard = self.lock()?;
+        let list = guard
+            .lists
+            .iter()
+            .find(|l| l.name == list_name)
+            .ok_or_else(|| StorageError::NotFound {
+                message: format!("名單 `{list_name}` 不存在"),
+            })?;
+        let mut out: Vec<_> = guard
+            .versions
+            .iter()
+            .filter(|v| v.list_id == list.id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|v| std::cmp::Reverse((v.imported_at, v.id)));
+        out.truncate(
+            limit.clamp(1, crate::reference_list::REFERENCE_VERSION_LIST_LIMIT_MAX) as usize,
+        );
+        Ok(out)
+    }
+
+    async fn get_entry_aliases(
+        &self,
+        entry_id: uuid::Uuid,
+        limit: u32,
+    ) -> Result<Vec<crate::reference_list::ReferenceAlias>, StorageError> {
+        let guard = self.lock()?;
+        let mut out: Vec<_> = guard
+            .aliases
+            .iter()
+            .filter(|a| a.entry_id == entry_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.normalized_key.cmp(&b.normalized_key));
+        let max = u32::try_from(crate::reference_list::REFERENCE_ALIASES_PER_ENTRY_MAX)
+            .unwrap_or(u32::MAX);
+        out.truncate(limit.clamp(1, max) as usize);
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,6 +13,8 @@ chrono = { workspace = true }
 core-model = { workspace = true }
 dotenvy = { workspace = true }
 hex = { workspace = true }
+# 參考名單的 normalized_key 一律在這裡算（ReferenceAliasInput::new），adapter 拿不到別的算法。純函式庫、無 I/O。
+name-lexicon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

@@ -214,6 +214,8 @@ fn build_api_full(
         graph_projection,
         chunks: chunks.into(),
         cooccurrence,
+        reference_lists: None,
+        reference_lists_config: core_config::ReferenceListsSection::default(),
         import: None,
         search: None.into(),
         semantic_search: None.into(),

@@ -97,6 +97,9 @@ token 管理是 admin only**。角色是嚴格超集（admin ⊃ operator ⊃ vi
 | POST | `/api/v1/tokens` | **admin** | 201 | 明文只回一次 |
 | GET | `/api/v1/tokens` | **admin** | 200 | |
 | DELETE | `/api/v1/tokens/{id}` | **admin** | 204 | |
+| POST | `/api/v1/admin/reference-lists/{name}/versions` | **admin** | 201／200／400／413／422／409 | 匯入外部參考名單的新版本（ADR-018 M-b）。201 = 新版本已切成 active；200 = `outcome: unchanged`（同一份原始檔 sha256 已匯入過）。body 上限 `[reference_lists].max_import_bytes`（預設 64 MiB，獨立於一般 1 MiB）。伺服器端重算 `normalized_key`；body 帶 key 欄位回 400。稽核 `reference_list.import`（成功、unchanged、失敗都寫） |
+| POST | `/api/v1/admin/reference-lists/{name}/activate` | **admin** | 200／404 | body `{"version": "…"}`：把指定版本切成 active（回退）。稽核 `reference_list.activate` |
+| GET | `/api/v1/reference-lists` | viewer | 200／503 | 名單、active 版本、筆數、授權與顯名全文。沒接 Postgres 回 503 |
 
 POST `/api/v1/jobs` body：
 
@@ -128,6 +131,23 @@ POST `/api/v1/import`（Manual／JSON／CSV 上傳）是 `multipart/form-data`�
 上傳大小上限與其他路由分開（`[import].max_upload_bytes`，預設 10 MiB；
 其他路由仍是 `[http].request_body_limit_bytes` 1 MiB）。
 完整格式、欄位對映與上限見 `docs/developer/import-api.md`。
+
+POST `/api/v1/admin/reference-lists/{name}/versions`（ADR-018 M-b，admin）body：
+
+```json
+{"source_url": "…", "license": "…", "attribution": "顯名全文", "version": "20.1",
+ "fetched_at": "2026-12-08T00:00:00Z", "source_sha256": "<原始檔 sha256，64 字元小寫 hex>",
+ "entries": [{"external_id": "G0007", "entity_type": "threat_actor", "canonical_name": "APT28",
+              "aliases": [{"alias": "Fancy Bear", "lang": "en"}]}]}
+```
+
+`deny_unknown_fields`：送 `normalized_key` 會 400（伺服器端用 `name_lexicon::normalize_key` 重算）。伺服器拿不到原始檔，
+`source_sha256` **只驗格式、無法驗內容**，只記錄供追溯。同一次匯入 `external_id` 重複回 422；不認得的 `entity_type` 回 422。
+回應是 `ImportReport`（`outcome`、計數、`aliases_truncated`、`aliases_merged`、`aliases_dropped_empty`、`previous_active_version`）。
+body 上限 `[reference_lists].max_import_bytes`（預設 64 MiB，`config/default.toml`）；路由與 STIX 匯入一樣另掛
+`DefaultBodyLimit`（上限 + 64 KiB），讓 handler 先回「是 `max_import_bytes` 擋的」413。
+metrics：`osint_reference_list_imported_total`、`osint_reference_list_import_unchanged_total`、
+`osint_reference_list_import_failed_total`（第一次觸發前不會出現在 `/metrics`）。
 
 ## 共用規則（資源類 endpoint）
 

@@ -52,6 +52,8 @@ async fn run() -> Result<(), String> {
     // 查詢端與 indexer 共用同一套簡繁轉換。載入失敗就不要起來：
     // 起來了卻用未轉換的查詢字串，繁體問句會靜默漏掉簡體文件。
     indexer::script::init()?;
+    // 名單 key（ADR-018 M-b）也靠 t2s；載入失敗不能起來，理由同上。
+    name_lexicon::init().map_err(|err| err.to_string())?;
     let cfg = AppConfig::load().map_err(|err| err.to_string())?;
     let jwt_secret = cfg
         .auth
@@ -368,6 +370,8 @@ async fn run() -> Result<(), String> {
         graph_projection,
         chunks,
         cooccurrence,
+        reference_lists: Some(Arc::new(store.clone()) as core_api::SharedReferenceLists),
+        reference_lists_config: cfg.reference_lists.clone(),
         import,
         search,
         semantic_search,

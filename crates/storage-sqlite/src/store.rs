@@ -40,13 +40,13 @@ use crate::mapping;
 
 /// 一次查詢要用的連線。語意與取捨同 `storage-postgres` 的 `PgConn`：
 /// `RelationalStore` 只實作一次，執行對象在連線池與交易之間切換。
-enum SqliteConn<'a> {
+pub(crate) enum SqliteConn<'a> {
     Pooled(sqlx::pool::PoolConnection<sqlx::Sqlite>),
     Tx(tokio::sync::MutexGuard<'a, sqlx::Transaction<'static, sqlx::Sqlite>>),
 }
 
 impl SqliteConn<'_> {
-    fn as_mut(&mut self) -> &mut sqlx::SqliteConnection {
+    pub(crate) fn as_mut(&mut self) -> &mut sqlx::SqliteConnection {
         match self {
             SqliteConn::Pooled(conn) => conn,
             SqliteConn::Tx(tx) => tx,
@@ -57,11 +57,12 @@ impl SqliteConn<'_> {
 /// SQLite embedded + relational store。
 #[derive(Debug, Clone)]
 pub struct SqliteEmbeddedStore {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
     path: PathBuf,
     /// `Some` 代表這個 handle 綁在一條進行中的交易上。說明同
     /// `PostgresCanonicalStore::tx`。
-    tx: Option<std::sync::Arc<tokio::sync::Mutex<sqlx::Transaction<'static, sqlx::Sqlite>>>>,
+    pub(crate) tx:
+        Option<std::sync::Arc<tokio::sync::Mutex<sqlx::Transaction<'static, sqlx::Sqlite>>>>,
 }
 
 fn rfc3339(ts: DateTime<Utc>) -> String {
@@ -172,7 +173,7 @@ impl SqliteEmbeddedStore {
     }
 
     /// 這次查詢要用哪條連線：綁了交易就用交易那條，否則向池子借。
-    async fn conn(&self) -> Result<SqliteConn<'_>, StorageError> {
+    pub(crate) async fn conn(&self) -> Result<SqliteConn<'_>, StorageError> {
         match &self.tx {
             Some(tx) => Ok(SqliteConn::Tx(tx.lock().await)),
             None => Ok(SqliteConn::Pooled(

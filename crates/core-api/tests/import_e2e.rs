@@ -146,6 +146,8 @@ fn build_api(stack: &Stack, producer: Arc<EventProducer>, import_config: ImportS
         graph_projection: None,
         chunks: None.into(),
         cooccurrence: None,
+        reference_lists: None,
+        reference_lists_config: core_config::ReferenceListsSection::default(),
         import: Some(Arc::new(ImportState {
             store: Arc::new(stack.pg.clone()),
             sink: Arc::new(sink),

@@ -364,12 +364,14 @@ let pg = db.store().clone();             // 需要 DSN 的 guard 用 db.dsn()
   各約 87～90 秒。細節見 KNOWN_GAPS §27。
 - 新 crate 要用：`[dev-dependencies]` 加 `storage-postgres = { path = "../storage-postgres", features = ["test-support"] }`。
 - 唯二刻意連開發 DB 的測試：`no_stale_enabled_test_connectors.rs`（守門）與 `acceptance/tests/failure_recovery.rs`（`#[ignore]`）。
-- ⚠️ **跑測試會讓開發 DB 的 migration 跑在容器 image 前面。** 守門測試會對開發 DB 呼叫 `migrate()`，
-  所以新 migration 一加進來、測試一跑，開發 DB 就已經套用了；但執行中的容器還是舊 image。
-  舊 binary 重啟時，sqlx 看到它不認得的版本會回 `VersionMissing`，**服務起不來**
-  （`ignore_missing` 預設關，見 sqlx-core `validate_applied_migrations`）。
-  2026-11-18 實際發生過：0021 在 07:41 UTC 已套用到開發 DB，比 image 重建早了好幾個小時；
-  那段時間任何一個容器重啟都會失敗。所以有 migration 的改動，測完要盡快 `make image-build` 再 force-recreate。
+- **測試不可對開發 DB 呼叫 `migrate()`**（2026-12-08 起）。開發 DB 只由 osint-api 啟動時 migrate。
+  歷史：守門測試原本對開發 DB 呼叫 `migrate()`，新 migration 一加進來、測試一跑就被套上去，跑在容器 image 前面：
+  - 2026-11-18：0021 在 07:41 UTC 已套用，比 image 重建早好幾小時；那段時間舊 binary 重啟會因 sqlx `VersionMissing`
+    起不來（`ignore_missing` 預設關）。當時只寫了「測完盡快 image-build」這個 workaround，根因沒修。
+  - 2026-12-08：0023 在 M-b 實作期間、commit 前就被套用（`_sqlx_migrations.installed_on` 12:26 UTC，osint-api 自 11:01 未重啟）。
+    若 migration 之後再改，checksum 對不上就要手動 DROP＋刪 `_sqlx_migrations` 列（2026-12-07 的 0022 就這樣清過一次）。
+  - 修法：拿掉 `no_stale_enabled_test_connectors.rs` 的 `migrate()`（它只讀寫 connectors）。新寫連開發 DB 的測試不要加回來；
+    要 schema 用一次性 DB（`storage_postgres::test_db`）。
 - Redpanda 用 `core_events::TestTopics` 隔離（2026-11-17 起）：每個測試一個 `osinttest-<uuidv7>` topic namespace，
   執行中的服務訂不到測試事件；drop 時刪掉該 namespace 的 topic 與 group。
 

@@ -42,6 +42,10 @@ pub enum CliError {
     #[error("參數不合法：{message}")]
     InvalidArgument { message: String },
 
+    /// 呼叫 core-api 失敗（`reference-list` 子命令）。
+    #[error("{message}")]
+    Api { message: String },
+
     #[error("Redpanda 查詢失敗：{message}")]
     Broker { message: String },
 

@@ -2,6 +2,7 @@
 
 mod error;
 mod mapping;
+mod reference_list;
 mod security;
 mod store;
 // 測試輔助（drop 時停用 connector、跨行程測試鎖）只在 `test-support` feature 下編譯，

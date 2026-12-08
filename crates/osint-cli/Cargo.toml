@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 publish.workspace = true
-description = "本機唯讀查詢 CLI：直連 Core 資料庫列出 Source／Connector／RawEvidence／Document／Job 與服務健康狀態"
+description = "本機查詢 CLI：直連 Core 資料庫列出 Source／Connector／RawEvidence／Document／Job 與服務健康狀態；reference-list 子命令解析名單原始檔後呼叫 core-api admin endpoint"
 
 [[bin]]
 name = "osint-cli"
@@ -15,6 +15,8 @@ path = "src/main.rs"
 chrono = { workspace = true }
 clap = { workspace = true }
 comfy-table = { workspace = true }
+# reference-list 子命令：機關名錄／自建別名表 CSV。
+csv = { workspace = true }
 core-config = { workspace = true }
 core-events = { workspace = true }
 core-model = { workspace = true }
@@ -23,6 +25,8 @@ hex = { workspace = true }
 # 搜尋語法與 index 欄位常數。CLI 與 core-api 用同一支 build()，
 # 兩邊各寫一份會出現「CLI 查得到、API 查不到」且不會報錯。
 indexer = { path = "../indexer" }
+# reference-list 子命令呼叫 core-api admin endpoint（只有這個子命令走 HTTP）。
+reqwest = { workspace = true, features = ["json"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

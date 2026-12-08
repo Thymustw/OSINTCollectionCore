@@ -15,7 +15,8 @@
 | **是** | 本機管理工具。直接連 Core 的 PostgreSQL 與 SeaweedFS。 |
 | **不是** | 給遠端使用者的介面。它**不經過 core-api**，因此**沒有 RBAC、沒有 AuditLog**。 |
 | **能做** | 查詢。列出、顯示單筆、看 provenance、health check。 |
-| **不能做** | 任何寫入或刪除。刻意沒有實作。 |
+| **不能做** | 直接寫入或刪除資料庫。刻意沒有實作。 |
+| **例外** | `reference-list import／activate／list`（外部參考名單）**不直連資料庫**，而是呼叫 core-api 的 admin endpoint，需要 `OSINT_API_TOKEN`（admin 角色），有 RBAC 與稽核。見 [reference-lists.md](reference-lists.md)。 |
 
 **為什麼唯讀**：寫入操作必須走 `core-api`（`POST/PATCH/DELETE /api/v1/...`），
 那條路徑才有授權檢查與稽核紀錄。如果 CLI 也能寫，就等於開了一條沒有稽核的後門。
@@ -443,6 +444,24 @@ PostgreSQL 與 Redis 的「位址」欄顯示的是 SecretRef 名稱而不是連
 因為 DSN 含密碼，不該印到終端機或 log 裡。
 
 ---
+
+## `reference-list`：外部參考名單（走 core-api）
+
+與上面的子命令不同：在本機解析原始檔、算原始檔 sha256，再呼叫
+`POST /api/v1/admin/reference-lists/{name}/versions`（**admin**、寫稽核）。需要環境變數 `OSINT_API_TOKEN`。
+
+```bash
+export OSINT_API_TOKEN=...   # role=admin 的 API token
+osint-cli reference-list import --list tw-gov-agencies --file govenorgan.csv --format tw-gov-csv \
+  --version 2026-12-08 --source-url https://www.gov.tw/govenorgan.csv \
+  --license "政府資料開放授權條款第 1 版" \
+  --attribution "資料來源：行政院人事行政總處／中華民國政府入口網，機關名錄雙語詞彙"
+osint-cli reference-list list
+osint-cli reference-list activate --list tw-gov-agencies --version 2026-11-01   # 回退
+```
+
+`--format`：`attack-stix`、`tw-gov-csv`、`wikidata-json`、`custom-csv`。`--dry-run` 只印出要送的 JSON。
+完整說明（各格式欄位、版本標籤、顯名聲明、回退）見 [reference-lists.md](reference-lists.md)。
 
 ## 用 `--json` 接腳本
 

@@ -123,6 +123,8 @@ fn build_api(stack: &Stack, index: &str, role: Role) -> TestApi {
         graph_projection: None,
         chunks: None.into(),
         cooccurrence: None,
+        reference_lists: None,
+        reference_lists_config: core_config::ReferenceListsSection::default(),
         import: None,
         search: Some(Arc::new(SearchState {
             store: stack.os.clone(),

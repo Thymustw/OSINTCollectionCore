@@ -76,7 +76,7 @@ pub struct CollectStateTestLock {
 /// 兩個變體是 adapter 能同時服務「連線池」與「進行中的交易」的關鍵：
 /// `RelationalStore` 的整份實作只寫一次，執行對象在這裡切換。
 /// 沒有這層的話，交易路徑就得複製一份 80 個方法的 SQL，兩份遲早分岔。
-enum PgConn<'a> {
+pub(crate) enum PgConn<'a> {
     /// 從池子臨時借一條。語意與先前直接把 `&PgPool` 當 executor 相同
     /// （sqlx 對 `&Pool` 的 `Executor` 實作本來就是「借一條、用完還」）。
     Pooled(sqlx::pool::PoolConnection<sqlx::Postgres>),
@@ -85,7 +85,7 @@ enum PgConn<'a> {
 }
 
 impl PgConn<'_> {
-    fn as_mut(&mut self) -> &mut sqlx::PgConnection {
+    pub(crate) fn as_mut(&mut self) -> &mut sqlx::PgConnection {
         match self {
             PgConn::Pooled(conn) => conn,
             PgConn::Tx(tx) => tx,
@@ -96,12 +96,13 @@ impl PgConn<'_> {
 /// PostgreSQL canonical + relational store。
 #[derive(Debug, Clone)]
 pub struct PostgresCanonicalStore {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
     /// `Some` 代表這個 handle 綁在一條進行中的交易上（由
     /// [`PostgresCanonicalStore::begin`] 產生，外部拿不到這種 handle）。
     /// 交易是**序列**的，`Mutex` 只是為了在 `&self` 介面下取得 `&mut Transaction`，
     /// 不是為了讓多個工作同時用同一條交易——那本來就是錯的用法。
-    tx: Option<std::sync::Arc<tokio::sync::Mutex<sqlx::Transaction<'static, sqlx::Postgres>>>>,
+    pub(crate) tx:
+        Option<std::sync::Arc<tokio::sync::Mutex<sqlx::Transaction<'static, sqlx::Postgres>>>>,
 }
 
 impl PostgresCanonicalStore {
@@ -123,7 +124,7 @@ impl PostgresCanonicalStore {
     }
 
     /// 這次查詢要用哪條連線：綁了交易就用交易那條，否則向池子借。
-    async fn conn(&self) -> Result<PgConn<'_>, StorageError> {
+    pub(crate) async fn conn(&self) -> Result<PgConn<'_>, StorageError> {
         match &self.tx {
             Some(tx) => Ok(PgConn::Tx(tx.lock().await)),
             None => Ok(PgConn::Pooled(self.pool.acquire().await.map_err(map_sqlx)?)),

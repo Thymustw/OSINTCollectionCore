@@ -1,4 +1,4 @@
-//! 各子命令的實作。全部唯讀。
+//! 各子命令的實作。除 `reference_list`（走 core-api admin endpoint）外全部唯讀。
 
 pub mod connectors;
 pub mod documents;
@@ -6,6 +6,7 @@ pub mod entities;
 pub mod health;
 pub mod jobs;
 pub mod raw;
+pub mod reference_list;
 pub mod search;
 pub mod sources;
 

@@ -85,6 +85,7 @@ nav:
       - 在圖上看關聯: usage/graph.md
       - 發現新關聯（Discovery）: usage/discovery.md
       - STIX 匯入匯出: usage/stix.md
+      - 外部參考名單: usage/reference-lists.md
       - 命令列工具: usage/cli.md
   - 部署與維運:
       - operations/index.md

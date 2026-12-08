@@ -61,6 +61,9 @@ pub struct AppConfig {
     pub ai_gateway: AiGatewaySection,
     #[serde(default)]
     pub stix: StixSection,
+    /// 參考名單匯入（ADR-018 M-b）。
+    #[serde(default)]
+    pub reference_lists: ReferenceListsSection,
     /// 資料保留期限。形狀預留給其他表（failed_events／audit_log），目前只實作 jobs。
     #[serde(default)]
     pub retention: RetentionSection,
@@ -862,6 +865,25 @@ impl Default for ImportSection {
             max_field_bytes: 65_536,
             max_depth: 32,
             max_columns: 512,
+        }
+    }
+}
+
+/// 參考名單匯入（`POST /api/v1/admin/reference-lists/{name}/versions`，ADR-018 M-b）。
+///
+/// 跟 `[http].request_body_limit_bytes` 是兩條獨立界線（同 `[stix]` 的做法）：一般 API body 維持 1 MiB，
+/// 名單匯入另給上限。entry 數上限是 `storage_core::REFERENCE_ENTRIES_PER_IMPORT_MAX`（程式常數，不開放設定）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceListsSection {
+    /// 匯入請求 body 上限（bytes，已解析的 JSON）。超過回 413。
+    pub max_import_bytes: u64,
+}
+
+impl Default for ReferenceListsSection {
+    fn default() -> Self {
+        Self {
+            // ATT&CK enterprise 解析後約幾百 KB；Wikidata 子集數萬筆約數十 MB。推測值，未實測。
+            max_import_bytes: 64 * 1024 * 1024,
         }
     }
 }

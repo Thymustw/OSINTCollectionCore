@@ -8009,6 +8009,337 @@ where
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// ReferenceListStore（ADR-018 M-b）
+// ---------------------------------------------------------------------------
+
+/// 參考名單契約。每次呼叫用獨一無二的名單名稱，可在共用 DB 上重複跑（但建議一次性 DB）。
+///
+/// 驗：匯入→查得到（繁簡、全形、空白同 key）；同 sha256 再匯 → `Unchanged`、筆數不變；
+/// 新版本 → 舊版查不到、新版查得到、舊版資料仍在（可追溯）；匯入中途失敗（同版本 `external_id`
+/// 重複違反 UNIQUE）→ 整個回滾、舊 active 不變、沒有殘留版本；版本標籤重複 → `Conflict`；
+/// `activate_version` 切回舊版；alias 截斷計數；entity_type 過濾；空 key 回空；同一 list 最多一個 active。
+pub async fn assert_reference_list_store<S>(store: &S) -> Result<(), StorageError>
+where
+    S: crate::reference_list::ReferenceListStore,
+{
+    use crate::reference_list::{
+        ImportOutcome, REFERENCE_ALIASES_PER_ENTRY_MAX, ReferenceAliasInput, ReferenceEntryInput,
+        ReferenceListMeta, ReferenceVersionMeta, reference_lookup_key,
+    };
+
+    fn fail(message: impl Into<String>) -> StorageError {
+        StorageError::Unknown {
+            backend: "conformance",
+            message: message.into(),
+        }
+    }
+    fn entry(id: &str, t: EntityType, aliases: &[(&str, Option<&str>)]) -> ReferenceEntryInput {
+        ReferenceEntryInput {
+            external_id: id.into(),
+            entity_type: t,
+            canonical_name: aliases.first().map_or("x", |a| a.0).into(),
+            aliases: aliases
+                .iter()
+                .map(|(a, l)| ReferenceAliasInput::new(a, *l))
+                .collect(),
+        }
+    }
+    let tag = Uuid::now_v7().simple().to_string();
+    let name = format!("conf-{}", &tag[tag.len() - 20..]);
+    let list = ReferenceListMeta {
+        name: name.clone(),
+        source_url: "https://example.invalid/list".into(),
+        license: "conformance".into(),
+        attribution: "© conformance".into(),
+    };
+    let sha = |c: char| c.to_string().repeat(64);
+    let ver = |label: &str, c: char| ReferenceVersionMeta {
+        version: label.into(),
+        fetched_at: Utc::now(),
+        source_sha256: sha(c),
+        imported_by: "conformance".into(),
+    };
+    // 唯一 key：避免共用 DB 上與其他名單撞 key 讓查詢筆數不準。
+    let mss = format!("國家安全部{tag}");
+    let apt = format!("APT{tag}");
+    let many: Vec<String> = (0..REFERENCE_ALIASES_PER_ENTRY_MAX + 3)
+        .map(|i| format!("alias{i}-{tag}"))
+        .collect();
+    let many_refs: Vec<(&str, Option<&str>)> = many.iter().map(|a| (a.as_str(), None)).collect();
+    let v1_entries = vec![
+        entry(
+            "Q1",
+            EntityType::Organization,
+            &[(&mss, Some("zh-tw")), ("MSS", Some("en"))],
+        ),
+        entry(
+            "G0001",
+            EntityType::ThreatActor,
+            &[(&apt, Some("en")), (&format!("APT {tag}"), Some("en"))],
+        ),
+        entry("G0002", EntityType::ThreatActor, &many_refs),
+    ];
+
+    // 1. 第一次匯入。
+    let r1 = store
+        .import_version(&list, &ver("v1", 'a'), &v1_entries)
+        .await?;
+    if r1.outcome != ImportOutcome::Imported || !r1.active || r1.previous_active_version.is_some() {
+        return Err(fail(format!("第一次匯入結果不對：{r1:?}")));
+    }
+    if r1.entry_count != 3 {
+        return Err(fail(format!("entry_count 應為 3，得到 {}", r1.entry_count)));
+    }
+    // Q1: 2、G0001: 1（APT{tag} 與 APT {tag} 同 key 合併）、G0002: 截到上限。
+    let expected_aliases = 2 + 1 + REFERENCE_ALIASES_PER_ENTRY_MAX as u64;
+    if r1.alias_count != expected_aliases || r1.aliases_truncated != 3 || r1.aliases_merged != 1 {
+        return Err(fail(format!(
+            "alias 計數不對（預期 {expected_aliases}／截斷 3／合併 1）：{r1:?}"
+        )));
+    }
+
+    // 2. 繁簡、全形、空白同 key 查得到。
+    let simplified = reference_lookup_key(&format!("国家 安全部{tag}"));
+    let hits = store
+        .find_entries_by_normalized_key(&simplified, None, 10)
+        .await?;
+    if hits.len() != 1 || hits[0].entry.external_id != "Q1" || hits[0].list.name != name {
+        return Err(fail(format!("繁簡同 key 查不到或筆數不對：{hits:?}")));
+    }
+    if hits[0].aliases.len() != 2 || !hits[0].version.active || hits[0].version.version != "v1" {
+        return Err(fail(format!("命中的別名／版本不對：{:?}", hits[0])));
+    }
+    if hits[0].list.attribution != "© conformance" {
+        return Err(fail("命中沒有帶回顯名聲明"));
+    }
+    let fullwidth = reference_lookup_key(&format!("ＡＰＴ　{tag}"));
+    let hits = store
+        .find_entries_by_normalized_key(&fullwidth, Some(EntityType::ThreatActor), 10)
+        .await?;
+    if hits.len() != 1 || hits[0].entry.external_id != "G0001" {
+        return Err(fail(format!("全形＋空白同 key 查不到：{hits:?}")));
+    }
+    let wrong_type = store
+        .find_entries_by_normalized_key(&fullwidth, Some(EntityType::Organization), 10)
+        .await?;
+    if !wrong_type.is_empty() {
+        return Err(fail("entity_type 過濾沒有作用"));
+    }
+    if !store
+        .find_entries_by_normalized_key("", None, 10)
+        .await?
+        .is_empty()
+    {
+        return Err(fail("空 key 應回空"));
+    }
+    let g2 = store
+        .find_entries_by_normalized_key(&reference_lookup_key(&many[0]), None, 10)
+        .await?;
+    let g2_aliases = store.get_entry_aliases(g2[0].entry.id, 1000).await?;
+    if g2_aliases.len() != REFERENCE_ALIASES_PER_ENTRY_MAX {
+        return Err(fail(format!(
+            "get_entry_aliases 應回 {REFERENCE_ALIASES_PER_ENTRY_MAX}，得到 {}",
+            g2_aliases.len()
+        )));
+    }
+    let truncated_key = reference_lookup_key(&many[REFERENCE_ALIASES_PER_ENTRY_MAX + 2]);
+    if !store
+        .find_entries_by_normalized_key(&truncated_key, None, 10)
+        .await?
+        .is_empty()
+    {
+        return Err(fail("被截斷的別名不應查得到"));
+    }
+
+    // 3. 同 sha256 再匯 → Unchanged、筆數不變、版本數不變。
+    let r_same = store
+        .import_version(&list, &ver("v1-again", 'a'), &v1_entries)
+        .await?;
+    if r_same.outcome != ImportOutcome::Unchanged
+        || r_same.version_id != r1.version_id
+        || r_same.entry_count != r1.entry_count
+        || r_same.alias_count != r1.alias_count
+    {
+        return Err(fail(format!(
+            "同 sha256 應回 Unchanged 與既有計數：{r_same:?}"
+        )));
+    }
+    let versions = store.list_reference_versions(&name, 100).await?;
+    if versions.len() != 1 {
+        return Err(fail(format!(
+            "Unchanged 不應建新版本，現有 {}",
+            versions.len()
+        )));
+    }
+
+    // 4. 匯入中途失敗（同版本 external_id 重複 → UNIQUE）→ 整個回滾。
+    let broken = vec![
+        entry(
+            "Q9",
+            EntityType::Organization,
+            &[(&format!("broken{tag}"), None)],
+        ),
+        entry(
+            "Q9",
+            EntityType::Organization,
+            &[(&format!("broken2{tag}"), None)],
+        ),
+    ];
+    match store
+        .import_version(&list, &ver("broken", 'b'), &broken)
+        .await
+    {
+        Err(StorageError::Conflict { .. } | StorageError::ConstraintViolation { .. }) => {}
+        other => {
+            return Err(fail(format!(
+                "external_id 重複應回 Conflict，得到 {other:?}"
+            )));
+        }
+    }
+    let versions = store.list_reference_versions(&name, 100).await?;
+    if versions.len() != 1 || !versions[0].active || versions[0].version != "v1" {
+        return Err(fail(format!("失敗的匯入沒有完全回滾：{versions:?}")));
+    }
+    if !store
+        .find_entries_by_normalized_key(&reference_lookup_key(&format!("broken{tag}")), None, 10)
+        .await?
+        .is_empty()
+    {
+        return Err(fail("失敗的匯入留下了查得到的 entry"));
+    }
+    if store
+        .find_entries_by_normalized_key(&simplified, None, 10)
+        .await?
+        .len()
+        != 1
+    {
+        return Err(fail("失敗的匯入之後舊 active 版本查不到了"));
+    }
+
+    // 5. 版本標籤重複（換檔案卻沿用 v1）→ Conflict，舊 active 不變。
+    match store
+        .import_version(&list, &ver("v1", 'c'), &v1_entries)
+        .await
+    {
+        Err(StorageError::Conflict { .. }) => {}
+        other => return Err(fail(format!("版本標籤重複應回 Conflict，得到 {other:?}"))),
+    }
+
+    // 6. 新版本：舊版查不到、新版查得到、舊版資料仍在。
+    let v2_entries = vec![entry(
+        "Q1",
+        EntityType::Organization,
+        &[(&format!("外交部{tag}"), Some("zh-tw"))],
+    )];
+    let r2 = store
+        .import_version(&list, &ver("v2", 'd'), &v2_entries)
+        .await?;
+    if r2.outcome != ImportOutcome::Imported || r2.previous_active_version.as_deref() != Some("v1")
+    {
+        return Err(fail(format!("第二版匯入結果不對：{r2:?}")));
+    }
+    if !store
+        .find_entries_by_normalized_key(&simplified, None, 10)
+        .await?
+        .is_empty()
+    {
+        return Err(fail("新版 active 後舊版仍查得到"));
+    }
+    let v2_hits = store
+        .find_entries_by_normalized_key(&reference_lookup_key(&format!("外交部{tag}")), None, 10)
+        .await?;
+    if v2_hits.len() != 1 || v2_hits[0].version.version != "v2" {
+        return Err(fail(format!("新版查不到：{v2_hits:?}")));
+    }
+    let versions = store.list_reference_versions(&name, 100).await?;
+    let active: Vec<_> = versions.iter().filter(|v| v.active).collect();
+    if versions.len() != 2 || active.len() != 1 || active[0].version != "v2" {
+        return Err(fail(format!(
+            "應有 2 版、恰 1 個 active（v2）：{versions:?}"
+        )));
+    }
+    let old = versions
+        .iter()
+        .find(|v| v.version == "v1")
+        .ok_or_else(|| fail("舊版 v1 不見了"))?;
+    if old.entry_count != 3 || old.alias_count != expected_aliases {
+        return Err(fail(format!("舊版計數被改了：{old:?}")));
+    }
+    // 舊版資料仍在：entry 的別名還讀得到。
+    if store
+        .get_entry_aliases(g2[0].entry.id, 10)
+        .await?
+        .is_empty()
+    {
+        return Err(fail("舊版 entry 的別名被刪了（應可追溯）"));
+    }
+
+    // 7. 回退：切回 v1。
+    let act = store.activate_version(&name, "v1").await?;
+    if act.previous_active_version.as_deref() != Some("v2") || !act.activated.active {
+        return Err(fail(format!("activate_version 結果不對：{act:?}")));
+    }
+    if store
+        .find_entries_by_normalized_key(&simplified, None, 10)
+        .await?
+        .len()
+        != 1
+        || !store
+            .find_entries_by_normalized_key(
+                &reference_lookup_key(&format!("外交部{tag}")),
+                None,
+                10,
+            )
+            .await?
+            .is_empty()
+    {
+        return Err(fail("切回 v1 後查詢結果不對"));
+    }
+    let again = store.activate_version(&name, "v1").await?;
+    if again.previous_active_version.is_some() {
+        return Err(fail("對已 active 的版本 activate 應是 no-op"));
+    }
+    match store.activate_version(&name, "nope").await {
+        Err(StorageError::NotFound { .. }) => {}
+        other => return Err(fail(format!("不存在的版本應回 NotFound，得到 {other:?}"))),
+    }
+
+    // 8. list_reference_lists 帶 active 版本、版本數、顯名。
+    let lists = store.list_reference_lists().await?;
+    let info = lists
+        .iter()
+        .find(|i| i.list.name == name)
+        .ok_or_else(|| fail("list_reference_lists 找不到這份名單"))?;
+    if info.version_count != 2
+        || info.active_version.as_ref().map(|v| v.version.as_str()) != Some("v1")
+        || info.list.attribution != "© conformance"
+    {
+        return Err(fail(format!("list_reference_lists 內容不對：{info:?}")));
+    }
+
+    // 9. 輸入檢查：不合法 sha256 回 Configuration、不寫入。
+    match store
+        .import_version(
+            &list,
+            &ReferenceVersionMeta {
+                source_sha256: "XYZ".into(),
+                ..ver("bad", 'e')
+            },
+            &v2_entries,
+        )
+        .await
+    {
+        Err(StorageError::Configuration { .. }) => {}
+        other => {
+            return Err(fail(format!(
+                "不合法 sha256 應回 Configuration，得到 {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8095,5 +8426,12 @@ mod tests {
         assert_graph_cooccurrence_excluded(&g, |rid| std::future::ready(Ok(g.stored_edge(&rid))))
             .await
             .unwrap();
+    }
+
+    /// ADR-018 M-b：mock 與兩個 adapter 跑同一套名單契約。
+    #[tokio::test]
+    async fn mock_reference_list_store_conformance() {
+        let store = crate::mock::MockReferenceListStore::new();
+        assert_reference_list_store(&store).await.unwrap();
     }
 }

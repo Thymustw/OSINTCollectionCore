@@ -102,6 +102,8 @@ async fn pg_api() -> PgApi {
         graph_projection: None,
         chunks: None.into(),
         cooccurrence: None,
+        reference_lists: None,
+        reference_lists_config: core_config::ReferenceListsSection::default(),
         import: None,
         search: None.into(),
         semantic_search: None.into(),

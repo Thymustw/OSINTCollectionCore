@@ -5,7 +5,8 @@ use std::sync::Arc;
 use ai_gateway::OpenAiCompatibleLlmProvider;
 use connector_sdk::EvidenceSink;
 use core_config::{
-    CollectorSection, HybridSearchSection, ImportSection, RetentionJobsConfig, StixSection,
+    CollectorSection, HybridSearchSection, ImportSection, ReferenceListsSection,
+    RetentionJobsConfig, StixSection,
 };
 use core_events::EventProducer;
 use core_jobs::JobService;
@@ -173,6 +174,9 @@ pub struct CooccurrenceOpsState {
 
 pub type SharedStore = Arc<dyn CanonicalWriteStore + Send + Sync>;
 
+/// 參考名單（ADR-018 M-b）。綁 capability，不綁 PostgreSQL（CLAUDE.md §13）。
+pub type SharedReferenceLists = Arc<dyn storage_core::ReferenceListStore + Send + Sync>;
+
 /// 物件儲存（Raw Evidence blob）handle。理由同 [`SharedStore`]：
 /// handler 只需要 `ObjectStore` 的四個方法，不需要知道後面是哪一套 S3 相容後端。
 pub type SharedObjects = Arc<dyn ObjectStore + Send + Sync>;
@@ -272,6 +276,11 @@ pub struct AppState {
     /// 段落共現對帳（ADR-016 D9 M3）。`None` 代表沒接上 Postgres，
     /// **只有** `GET /api/v1/ops/cooccurrence` 回 503。
     pub cooccurrence: Option<Arc<CooccurrenceOpsState>>,
+    /// 參考名單（ADR-018 M-b）。`None` 代表沒接上 Postgres，`/reference-lists` 與
+    /// `/admin/reference-lists/*` 回 503。
+    pub reference_lists: Option<SharedReferenceLists>,
+    /// `[reference_lists]`：匯入 body 上限。永遠有值（有 `Default`）。
+    pub reference_lists_config: ReferenceListsSection,
     pub import: Option<Arc<ImportState>>,
     /// 全文搜尋。空代表 OpenSearch 還沒接上（背景重試中，見 [`Late`]）。
     pub search: Late<SearchState>,

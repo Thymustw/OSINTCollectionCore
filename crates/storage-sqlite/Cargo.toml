@@ -11,6 +11,8 @@ description = "SQLite EmbeddedStore + RelationalStore adapter"
 async-trait = { workspace = true }
 chrono = { workspace = true }
 core-model = { workspace = true }
+# reference_list_versions.key_normalizer 記錄算 key 的規則版本。
+name-lexicon = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true, default-features = false, features = ["sqlite"] }
 storage-core = { workspace = true }

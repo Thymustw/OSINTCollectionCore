@@ -50,6 +50,7 @@ Domain 只依賴 `storage-core`。具體 adapter 由 bootstrap／composition 注
 | `EventOutboxStore` | postgres + sqlite | V0.3 transactional outbox（migration `0020`）。見下方「`EventOutboxStore`」 |
 | `ChunkStore` | postgres + sqlite | 段落（ADR-016 D5，migration `0021`）。見下方「`ChunkStore`」 |
 | `ChunkEntityStore` | postgres + sqlite | 段落 ↔ 實體對應與實體共現（ADR-016 D9，migration `0022`）。見下方「`ChunkEntityStore`」 |
+| `ReferenceListStore` | postgres + sqlite；mock：`storage_core::mock::MockReferenceListStore` | 外部參考名單（ADR-018 M-b，migration `0023`）。見下方「`ReferenceListStore`」 |
 | `CanonicalWriteStore` | postgres + sqlite | `TransactionalStore + EventOutboxStore` 的 blanket。給「業務寫入與事件列同一交易」的呼叫端 |
 | `RelationalStore` | postgres + sqlite | V0.1 18 張表的 CRUD；`put_*` = upsert；含 `source_network_rules`。V0.2 Phase 0c 另加 migration `0007` 的五張表；Phase 1e 再加 `0008`（`entities.merged_into`、`merge_history.merged_relationships`）；Phase 3 Step 1 再加 `0010`（`embeddings` metadata，`put_embedding` **不是** upsert）與 `0011`（`duplicate_groups.model`）；ADR-012 Step 0 再加 `0012`（`merge_history.auto_approval_audit`）。見 `schema-v0.2.md` |
 | `SearchStore` | `storage-opensearch`；mock：`storage_core::mock::MockSearchStore` | OpenSearch 文件索引／查詢（`index`／`bulk_index`／`bulk_upsert_fields`／`query`／`search`／`delete`／`update_fields`／`vector_search`） |
@@ -247,7 +248,7 @@ migrations/postgres/   Core canonical（sqlx migrate；adapter 也可 `PostgresC
 migrations/sqlite/     Embedded / App / projection（`SqliteEmbeddedStore::migrate`）
 ```
 
-SQLite schema 語意對齊 PostgreSQL，但不共用同一份 SQL（無 JSONB / TIMESTAMPTZ）。見 `docs/developer/schema-v0.1.md`；V0.2 的 `0007`（Entity Resolution + `failed_events`）、`0008`（Entity Merge 欄位）與 `0009`（`entity_identifiers.normalized_value` 單欄索引）見 `docs/developer/schema-v0.2.md`。`0021`（`document_chunks`）見下方「`ChunkStore`」；`0022`（`chunk_entities` 等四張共現表）見下方「`ChunkEntityStore`」。
+SQLite schema 語意對齊 PostgreSQL，但不共用同一份 SQL（無 JSONB / TIMESTAMPTZ）。見 `docs/developer/schema-v0.1.md`；V0.2 的 `0007`（Entity Resolution + `failed_events`）、`0008`（Entity Merge 欄位）與 `0009`（`entity_identifiers.normalized_value` 單欄索引）見 `docs/developer/schema-v0.2.md`。`0021`（`document_chunks`）見下方「`ChunkStore`」；`0022`（`chunk_entities` 等四張共現表）見下方「`ChunkEntityStore`」；`0023`（`reference_lists` 等四張名單表）見下方「`ReferenceListStore`」。
 
 ## `RelationalStore` 的 V0.2 方法（Phase 0c）
 
@@ -759,6 +760,63 @@ conformance：`storage_core::conformance::assert_chunk_entity_store`（新增 +1
 postgres 在 `TestDatabase` 裡跑（`postgres_chunk_entity_store_contract`、
 `postgres_chunk_entity_concurrent_writers_keep_counts_exact`，後者 4 個 writer × 5 輪，
 4 是因為 `TestDatabase` 池子只有 5 條），sqlite 用一次性檔（`sqlite_chunk_entity_store_contract`，兩支都跑）。
+
+## `ReferenceListStore`（ADR-018 M-b 外部參考名單，migration `0023`，2026-12-08）
+
+介面與型別在 `crates/storage-core/src/reference_list.rs`（trait 的 doc comment 就是規格）；
+PG／SQLite 實作在各 adapter 的 `src/reference_list.rs`；mock 是 `storage_core::mock::MockReferenceListStore`。
+三者跑同一套 `conformance::assert_reference_list_store`。
+
+owner 裁決 Q1 (a)：名單存在獨立參考表、**不**寫進 `entity_aliases`、**沒有任何 FK 指向 `entities`**——
+`entity_aliases.entity_id` 有 FK，寫進去等於先為每一筆名單建一個沒有任何證據的實體。
+
+### 四張表（migration `0023`）
+
+| 表 | 欄位重點 | 約束 |
+|---|---|---|
+| `reference_lists` | `name`（`^[a-z0-9][a-z0-9-]{0,63}$`）、`source_url`、`license`（文字）、`attribution`（顯名全文，≤ 8192 字）、`created_at`、`updated_at` | `name` UNIQUE。匯入新版本時以請求的 meta 覆寫 url／license／attribution |
+| `reference_list_versions` | `version`（標籤）、`fetched_at`、`source_sha256`（原始檔）、`key_normalizer`、`entry_count`、`alias_count`、`aliases_truncated`、`active`、`imported_at`、`imported_by` | `(list_id, version)` UNIQUE、`(list_id, source_sha256)` UNIQUE、**partial unique index `reference_list_versions_one_active`**（PG `WHERE active`、SQLite `WHERE active = 1`）：同一 list 同時最多一個 active。`list_id` FK **不帶** CASCADE |
+| `reference_list_entries` | `external_id`（G 編號／Q 號／機關代碼）、`entity_type`（`EntityType` snake_case）、`canonical_name` | `(version_id, external_id)` UNIQUE；`version_id` FK ON DELETE CASCADE |
+| `reference_list_aliases` | `alias`（原文）、`lang`（可 null）、`normalized_key` | PK `(entry_id, normalized_key)`；`idx_reference_list_aliases_key (normalized_key)` 是查詢主路徑；`entry_id` FK ON DELETE CASCADE |
+
+欄位決策：
+
+- `key_normalizer`（任務規格沒有，我加的）：記錄算 key 的規則版本（`name_lexicon::KEY_NORMALIZER_VERSION`）。
+  規則一改，舊版本的 key 跟新查詢對不上而且**不報錯**，這欄是唯一能看出「要重匯」的地方。
+- `aliases_truncated`（同上）：超過每 entry 64 個別名被截掉的數量，存進版本列才能事後對帳，不只出現在一次性的 API 回應。
+- `entity_type` 不在 DB 做列舉 CHECK：與 `entities.entity_type` 一致，合法值由 adapter 用 `EntityType` 解析把關。
+- `source_sha256` 的格式 CHECK：PG 用 regex、SQLite 用 `GLOB`（SQLite 沒有 regex）。
+- 舊版本與其 entries **不刪**：可追溯、可切回。目前沒有刪除舊版本的 API（缺口，量大時要補清理）。
+
+### 語意
+
+- `import_version(list, version_meta, entries)`：一個交易內 建立或鎖住 list 列（PG `FOR UPDATE`；SQLite `BEGIN IMMEDIATE`
+  單寫者）→ 同 list 已有相同 `source_sha256` → 回 `Unchanged`、什麼都不寫、報告既有版本計數（既有版本若非 active **不會**
+  自動切回）→ 建版本（active=false）→ 寫 entries／aliases（PG 用 UNNEST 每批 5,000）→ **從 DB 數實際寫入列數**與預期對帳，
+  不符回 `CorruptionSuspected` 並回滾 → 寫計數 → 舊 active 設 false、新的設 true。任一步失敗整個回滾。
+- 同版本 `external_id` 重複 → DB UNIQUE → `Conflict`、整批回滾。版本標籤重複（換了檔案卻沿用舊標籤）→ `Conflict`。
+- `prepare_reference_import`（三邊共用）：同 entry 內 key 相同的別名合併（保留第一個原文，計 `aliases_merged`）、
+  key 為空（沒有任何字母數字）的丟棄（計 `aliases_dropped_empty`）、每 entry 超過 `REFERENCE_ALIASES_PER_ENTRY_MAX`（64）
+  截斷（計 `aliases_truncated`）。單次 entry 上限 `REFERENCE_ENTRIES_PER_IMPORT_MAX`（200,000），超過**整批拒收**（不截斷）。
+  空 entries 拒收（空版本切成 active 等於清空名單）。
+- `activate_version(list, version)`：回退路徑。同一交易內舊 active 設 false。本來就 active 是 no-op。
+- `find_entries_by_normalized_key(key, entity_type, limit)`：只查 active 版本；key 必須是 `reference_lookup_key` 算的
+  （與匯入同一支 `name_lexicon::normalize_key`）；空 key 回空；`limit` 夾 1..=100。
+- `list_reference_lists()`、`list_reference_versions(name, limit)`、`get_entry_aliases(entry_id, limit)`。
+
+### key 由誰算（不信任客戶端）
+
+`ReferenceAliasInput` 的 `normalized_key` 是私有欄位，只能經 `ReferenceAliasInput::new` 算出來——型別上不可能把客戶端給的
+key 寫進 DB。API body 也沒有 key 欄位（`deny_unknown_fields`，送了回 400）。
+
+### 驗證
+
+- `assert_reference_list_store`：匯入→查得到（繁簡、全形、空白同 key）；同 sha256 → `Unchanged`、版本數不變；
+  中途失敗（同版本 `external_id` 重複）→ 整個回滾、舊 active 不變、沒有殘留版本；版本標籤重複 → `Conflict`；
+  新版本 → 舊版查不到、新版查得到、舊版資料仍在；切回舊版；alias 截斷與合併計數；entity_type 過濾；不合法 sha256。
+- PG／SQLite 各有一支「繞過 adapter 直接 `UPDATE … SET active = TRUE`」的測試，驗 partial unique index 擋得下。
+- 突變驗證（2026-12-08 實測）：拿掉 SQLite 的 `reference_list_versions_one_active` → 該測試失敗（`changes: 2`）；
+  把 PG adapter 的交易換成自動 commit 的連線 → conformance 失敗於「失敗的匯入沒有完全回滾」（殘留 `broken` 版本列）。
 
 ## `ProjectionStore`（V0.2 Phase 0f）
 

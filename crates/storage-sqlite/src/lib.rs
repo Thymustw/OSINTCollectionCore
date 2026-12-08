@@ -2,6 +2,7 @@
 
 mod error;
 mod mapping;
+mod reference_list;
 mod store;
 
 pub use store::{SqliteEmbeddedStore, SqliteTransaction};

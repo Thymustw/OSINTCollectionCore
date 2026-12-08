@@ -48,6 +48,7 @@ pub mod graph;
 pub mod merge;
 pub mod objects;
 pub mod raw;
+pub mod reference_lists;
 pub mod relationships;
 pub mod similar;
 pub mod sources;
@@ -94,6 +95,7 @@ pub use merge::{
     AUDIT_ENTITY_MERGE, AUDIT_ENTITY_RESOLVE, AUDIT_ENTITY_RESOLVE_GRAPH_CONTEXT, AUDIT_MERGE_UNDO,
     AUDIT_RESOLUTION_CANDIDATE_APPROVE, AUDIT_RESOLUTION_CANDIDATE_REJECT,
 };
+pub use reference_lists::{AUDIT_REFERENCE_LIST_ACTIVATE, AUDIT_REFERENCE_LIST_IMPORT};
 pub use stix::{AUDIT_STIX_EXPORT, AUDIT_STIX_IMPORT};
 
 /// canonical store handle。沒接上 Postgres 時回 503。

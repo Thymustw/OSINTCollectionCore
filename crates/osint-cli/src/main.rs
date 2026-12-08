@@ -11,6 +11,7 @@ mod commands;
 mod context;
 mod error;
 mod output;
+mod reference_parse;
 
 use clap::Parser;
 use storage_core::conformance::load_workspace_dotenv;
@@ -60,6 +61,7 @@ async fn run(cli: Cli) -> Result<bool, CliError> {
         Command::Jobs { action } => commands::jobs::run(&ctx, action).await?,
         Command::Search(args) => commands::search::run(&ctx, args).await?,
         Command::Health => return commands::health::run(&ctx).await,
+        Command::ReferenceList { action } => commands::reference_list::run(&ctx, action).await?,
     }
     Ok(true)
 }

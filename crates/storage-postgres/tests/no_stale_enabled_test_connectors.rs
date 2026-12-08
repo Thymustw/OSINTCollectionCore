@@ -83,7 +83,11 @@ async fn connect() -> (String, PostgresCanonicalStore) {
     let store = PostgresCanonicalStore::connect(&dsn, 5)
         .await
         .expect("連 Postgres");
-    store.migrate().await.expect("migrate");
+    // **不要在這裡 migrate()**：這支測試連的是共用開發 DB。2026-12-08 實測，它的 migrate()
+    // 讓工作目錄裡尚未 commit 的 0023 在跑全量測試時就被套進開發 DB（_sqlx_migrations
+    // installed_on 12:26 UTC，osint-api 自 11:01 未重啟）——等於繞過「驗證→commit→image-build」
+    // 的 migration 順序；若 migration 之後再改，checksum 就對不上要手動清。這裡只查 connectors，
+    // 開發 DB 由 osint-api 啟動時 migrate。
     (dsn, store)
 }
 

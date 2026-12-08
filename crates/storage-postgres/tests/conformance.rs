@@ -315,3 +315,37 @@ async fn postgres_chunk_entity_concurrent_writers_keep_counts_exact() {
             .unwrap_or_else(|err| panic!("第 {round} 輪並發共現寫入：{err}"));
     }
 }
+
+/// ADR-018 M-b：參考名單匯入／Unchanged／新版本切換／回滾／回退／繁簡同 key。
+#[tokio::test]
+async fn postgres_reference_list_store_contract() {
+    let (store, _dsn, _db) = connect().await;
+    storage_core::conformance::assert_reference_list_store(&store)
+        .await
+        .expect(
+            "reference list store：匯入／Unchanged／新版本／中途失敗回滾／切回舊版／繁簡同 key",
+        );
+}
+
+/// 同一 list 同時最多一個 active：partial unique index 是最後防線，繞過 adapter 的寫入也要被擋。
+#[tokio::test]
+async fn postgres_reference_list_one_active_index_rejects_second_active() {
+    let (store, dsn, _db) = connect().await;
+    storage_core::conformance::assert_reference_list_store(&store)
+        .await
+        .expect("先建出有兩個版本的名單");
+    let pool = sqlx::PgPool::connect(&dsn).await.expect("連一次性 DB");
+    let err = sqlx::query(
+        "UPDATE reference_list_versions SET active = TRUE \
+         WHERE list_id = (SELECT list_id FROM reference_list_versions LIMIT 1)",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("兩個 active 應被 reference_list_versions_one_active 擋下");
+    assert!(
+        err.to_string()
+            .contains("reference_list_versions_one_active"),
+        "{err}"
+    );
+    pool.close().await;
+}

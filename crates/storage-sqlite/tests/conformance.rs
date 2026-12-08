@@ -238,3 +238,45 @@ async fn sqlite_chunk_entity_store_contract() {
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     concurrent.expect("chunk entity store：diff-replace 計數／冪等／clear／輸入檢查／分頁／對帳／CASCADE 不減計數／並發／交易＋outbox");
 }
+
+/// ADR-018 M-b：同 postgres 版，另驗 SQLite 的 partial unique index（`WHERE active = 1`）。
+#[tokio::test]
+async fn sqlite_reference_list_store_contract() {
+    let root = find_workspace_root().expect("workspace root");
+    let path: PathBuf = root.join(format!(
+        "var/osint-reflist-{}.sqlite",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let store = SqliteEmbeddedStore::connect(&path)
+        .await
+        .expect("開 SQLite");
+    store.migrate().await.expect("migrate");
+    let result = storage_core::conformance::assert_reference_list_store(&store).await;
+    // 繞過 adapter 直接把同 list 的版本全設 active → partial unique index 要擋下。
+    let second_active = async {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .expect("另開連線");
+        let r = sqlx::query(
+            "UPDATE reference_list_versions SET active = 1 \
+             WHERE list_id = (SELECT list_id FROM reference_list_versions LIMIT 1)",
+        )
+        .execute(&pool)
+        .await;
+        pool.close().await;
+        r
+    }
+    .await;
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    result.expect(
+        "reference list store：匯入／Unchanged／新版本／中途失敗回滾／切回舊版／繁簡同 key",
+    );
+    let err = second_active.expect_err("兩個 active 應被 reference_list_versions_one_active 擋下");
+    assert!(err.to_string().contains("UNIQUE"), "{err}");
+}

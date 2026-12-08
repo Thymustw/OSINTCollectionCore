@@ -1,4 +1,4 @@
-# Repository layout（41 個 crate；resolver／merge／ai-gateway／stix-adapter／chunker／content-clean／cooccurrence 目前是函式庫；十三個 Rust 服務 binary 與 Python 的 `osint-inference` 都在 compose 的 `app` profile）
+# Repository layout（42 個 crate；resolver／merge／ai-gateway／stix-adapter／chunker／content-clean／cooccurrence／name-lexicon 目前是函式庫；十三個 Rust 服務 binary 與 Python 的 `osint-inference` 都在 compose 的 `app` profile）
 
 Cargo workspace：`edition = "2024"`、`resolver = "3"`、`rust-version = "1.100.0"`；工具鏈 pin 在 `rust-toolchain.toml` 的 `channel = "1.100.0"`（2026-11-16 起釘版，與 `docker/Dockerfile` 的 `RUST_IMAGE` 同步升）。
 
@@ -47,7 +47,8 @@ crates/
   chunk-embedder/        段落向量服務（osint-chunk-embedder）：document.chunked → 從 PG 重讀段落 → osint-inference → OpenSearch osint-chunks
   cooccurrence/          段落 ↔ 實體對應與共現配對規則（ADR-016 D9 M2，純計算）；docs/developer/cooccurrence.md
   cooccurrence-worker/   段落共現服務（osint-cooccurrence-worker，D9 M3）：entity.extracted＋document.chunked 都齊才對應 → chunk_entities／entity_cooccurrences；有 --rebuild；與對應同一交易寫 cooccurrence.changed outbox（D9 M4-2）
-  osint-cli/             本機唯讀查詢 CLI（osint-cli）：直連 DB/物件儲存，不經 core-api
+  name-lexicon/          名稱正規化與名單比對（ADR-018 M-b，純函式庫）：比對 key（t2s＋去標點，可變長）、保 offset 的一對一摺疊、拉丁字邊界、Aho-Corasick LeftmostLongest；docs/developer/name-lexicon.md
+  osint-cli/             本機查詢 CLI（osint-cli）：直連 DB/物件儲存、不經 core-api 的唯讀查詢；唯一例外 `reference-list` 子命令解析名單原始檔後呼叫 core-api admin endpoint（ADR-018 M-b）
   acceptance/            跨服務驗收測試（SPEC §26 Acceptance F、failure/recovery）。無生產程式碼
 services/
   inference/             Python＋ONNX Runtime 向量推論服務（osint-inference，ADR-016 D2）。CLAUDE.md §3 允許 Python 用於 AI／模型執行環境；Core 只透過 HTTP 呼叫
@@ -59,8 +60,10 @@ migrations/
   sqlite/
 ```
 
-`osint-cli` 是**唯讀**的：它直接連 Core 的 PostgreSQL／SeaweedFS，因此不受 API 的 RBAC 與 AuditLog
-保護，所以刻意不提供任何寫入子命令——寫入一律走 `core-api`。用法見 `docs/user/cli.md`。
+`osint-cli` 的查詢子命令是**唯讀**的：它直接連 Core 的 PostgreSQL／SeaweedFS，因此不受 API 的 RBAC 與 AuditLog
+保護，所以刻意不提供任何直寫資料庫的子命令——寫入一律走 `core-api`。唯一會寫入的 `reference-list import／activate`
+（ADR-018 M-b）也是走 core-api 的 admin endpoint（`OSINT_API_TOKEN`），本機只負責解析原始檔與算 sha256。
+用法見 `docs/user/cli.md`、`docs/user/reference-lists.md`。
 
 `indexer` 同時放**索引**與**查詢語法**，這是刻意的：index mapping（欄位型別、analyzer、
 nested 結構）與查詢（要查哪些欄位、過濾掛在哪一欄、怎麼排序）是同一份契約的兩面。

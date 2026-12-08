@@ -1,7 +1,8 @@
 //! clap 子命令定義。
 //!
-//! 只有查詢子命令。這裡刻意沒有 create/update/delete：寫入必須走 core-api，
-//! 那條路徑才有 RBAC 與 AuditLog（見 `docs/user/cli.md`）。
+//! 除了 `reference-list` 之外只有查詢子命令。這裡刻意沒有 create/update/delete：寫入必須走 core-api，
+//! 那條路徑才有 RBAC 與 AuditLog（見 `docs/user/cli.md`）。`reference-list import／activate`
+//! 也是走 core-api 的 admin endpoint（本機只負責解析檔案），不直連資料庫。
 
 use clap::{Args, Parser, Subcommand};
 use uuid::Uuid;
@@ -74,6 +75,87 @@ pub enum Command {
     Search(SearchArgs),
     /// 對 PostgreSQL／SeaweedFS／Redis／OpenSearch／Redpanda 各做一次 health check
     Health,
+    /// 外部參考名單（ADR-018）：匯入、切換版本、列出。**走 core-api**（需要 OSINT_API_TOKEN）
+    ///
+    /// 與其他子命令不同：這裡不直連資料庫，而是在本機解析原始檔、算 sha256，
+    /// 再呼叫 `POST /api/v1/admin/reference-lists/...`（admin 權限、寫稽核）。
+    #[command(name = "reference-list")]
+    ReferenceList {
+        #[command(subcommand)]
+        action: ReferenceListAction,
+    },
+}
+
+/// 名單原始檔格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ReferenceFormat {
+    /// MITRE ATT&CK enterprise STIX bundle（取 intrusion-set）
+    AttackStix,
+    /// 機關名錄雙語詞彙 CSV（機關代碼, 機關名稱, 英文名稱, 上層機關）
+    TwGovCsv,
+    /// Wikidata wbgetentities 回應（labels＋aliases）
+    WikidataJson,
+    /// 自建別名表 CSV（external_id,entity_type,canonical_name,alias,lang）
+    CustomCsv,
+}
+
+#[derive(Debug, Args)]
+pub struct ReferenceImportArgs {
+    /// 名單名稱（小寫英數字與連字號），例如 mitre-attack-enterprise、tw-gov-agencies
+    #[arg(long)]
+    pub list: String,
+    /// 原始檔（下載下來的檔案；sha256 對它算）
+    #[arg(long)]
+    pub file: std::path::PathBuf,
+    #[arg(long, value_enum)]
+    pub format: ReferenceFormat,
+    /// 版本標籤。attack-stix 檔案若自帶版本可省略；其他格式必填（例如匯入日期 2026-12-08）
+    #[arg(long)]
+    pub version: Option<String>,
+    /// 來源 URL（寫進 reference_lists.source_url）
+    #[arg(long)]
+    pub source_url: String,
+    /// 授權（名稱或條款 URL）
+    #[arg(long)]
+    pub license: String,
+    /// 顯名／版權聲明全文
+    #[arg(long, conflicts_with = "attribution_file")]
+    pub attribution: Option<String>,
+    /// 從檔案讀顯名／版權聲明全文（多行聲明用這個）
+    #[arg(long)]
+    pub attribution_file: Option<std::path::PathBuf>,
+    /// 原始檔下載時間（RFC3339）。省略時用檔案的修改時間
+    #[arg(long)]
+    pub fetched_at: Option<String>,
+    /// wikidata-json 的 entity_type（其他格式忽略）
+    #[arg(long, default_value = "organization")]
+    pub entity_type: String,
+    /// core-api 位址。省略時用 config 的 [http].bind
+    #[arg(long)]
+    pub api_url: Option<String>,
+    /// 只解析並印出要送出的 JSON，不呼叫 API
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReferenceListAction {
+    /// 解析原始檔並匯入成新版本（同一份檔案再匯入會回 unchanged）
+    Import(ReferenceImportArgs),
+    /// 把指定版本切成 active（回退到舊版本）
+    Activate {
+        #[arg(long)]
+        list: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        api_url: Option<String>,
+    },
+    /// 列出名單、active 版本與筆數
+    List {
+        #[arg(long)]
+        api_url: Option<String>,
+    },
 }
 
 /// 所有 list 子命令共用的分頁參數。

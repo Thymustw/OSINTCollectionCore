@@ -13,6 +13,7 @@ pub mod graph_projection;
 pub mod health;
 pub mod mock;
 pub mod outbox;
+pub mod reference_list;
 pub mod source_text;
 pub mod traits;
 
@@ -36,6 +37,15 @@ pub use health::{HealthProvider, StorageHealth};
 #[cfg(feature = "test-support")]
 pub use outbox::EventOutboxTestSupport;
 pub use outbox::{EventOutboxStore, OUTBOX_CLAIM_LIMIT_MAX, OutboxEvent, clamp_outbox_limit};
+pub use reference_list::{
+    ActivateReport, ImportOutcome, ImportReport, PreparedReferenceEntry, PreparedReferenceImport,
+    REFERENCE_ALIASES_PER_ENTRY_MAX, REFERENCE_ENTRIES_PER_IMPORT_MAX, REFERENCE_FIND_LIMIT_MAX,
+    REFERENCE_LISTS_MAX, REFERENCE_VERSION_LIST_LIMIT_MAX, ReferenceAlias, ReferenceAliasInput,
+    ReferenceEntry, ReferenceEntryInput, ReferenceList, ReferenceListInfo, ReferenceListMeta,
+    ReferenceListStore, ReferenceListVersion, ReferenceMatch, ReferenceVersionMeta,
+    is_valid_reference_list_name, is_valid_sha256_hex, prepare_reference_import, reference_count,
+    reference_count_i32, reference_lookup_key, validate_reference_import,
+};
 pub use source_text::{chunk_source_text, truncate_on_char_boundary};
 pub use traits::{
     BudgetConsumption, BulkFailure, BulkIndexResult, CO_OCCURS_WITH, CO_OCCURS_WITH_GRAPH_TYPE,

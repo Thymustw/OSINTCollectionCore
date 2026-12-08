@@ -15,6 +15,8 @@ core-model = { workspace = true }
 # 相依方向只有這一個：core-security **不可以**反過來相依任何 storage crate
 # （理由與取捨見 src/security.rs 的模組註解）。
 core-security = { workspace = true }
+# reference_list_versions.key_normalizer 記錄算 key 的規則版本。
+name-lexicon = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true, default-features = false, features = ["postgres"] }
 storage-core = { workspace = true }

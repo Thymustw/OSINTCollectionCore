@@ -149,6 +149,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/tokens/{id}", delete(tokens::revoke_token))
         .route("/api/v1/ops/jobs/purge", post(ops::purge_jobs))
+        // 名單切回舊版（回退）。小 body，走一般 body limit。
+        .route(
+            "/api/v1/admin/reference-lists/{name}/activate",
+            post(resources::reference_lists::activate_version),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_mw::require_admin,
@@ -234,6 +239,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/events", get(resources::events::list_events))
         .route("/api/v1/events/{id}", get(resources::events::get_event))
         .route("/api/v1/raw/{id}", get(resources::raw::get_raw))
+        .route(
+            "/api/v1/reference-lists",
+            get(resources::reference_lists::list_reference_lists),
+        )
         // Operations Center（SPEC §31）。**需要認證**：後端拓樸與故障點
         // 對外部觀察者是有價值的情報，不該像 /health 那樣公開。
         .route("/api/v1/ops/health", get(ops::health))
@@ -326,12 +335,33 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(DefaultBodyLimit::max(stix_envelope));
 
+    // 名單匯入：admin，body 上限另計（[reference_lists].max_import_bytes），理由同 STIX。
+    let reference_limit =
+        usize::try_from(state.reference_lists_config.max_import_bytes).unwrap_or(usize::MAX);
+    let reference_import_routes = Router::new()
+        .route(
+            "/api/v1/admin/reference-lists/{name}/versions",
+            post(resources::reference_lists::import_version),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_mw::require_admin,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_mw::authenticate,
+        ))
+        .layer(DefaultBodyLimit::max(
+            reference_limit.saturating_add(64 * 1024),
+        ));
+
     public
         .merge(protected)
         .layer(RequestBodyLimitLayer::new(body_limit))
         .layer(DefaultBodyLimit::max(body_limit))
         .merge(import_routes)
         .merge(stix_import_routes)
+        .merge(reference_import_routes)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit::rate_limit,
