@@ -945,15 +945,48 @@ pub trait RelationalStore: HealthProvider {
     /// * `(entity_a_id, entity_b_id, method)` UNIQUE → 違反回
     ///   [`StorageError::Conflict`]。同一對用同一方法只有一筆；
     ///   **重跑 resolver 要沿用同一個 `id` 才是 upsert**，換 id 重寫會撞唯一鍵。
+    ///
+    /// **resolver 的生產寫入路徑不要用這支**，用
+    /// [`RelationalStore::upsert_resolution_candidate`]（依自然鍵 upsert）。
+    /// 這支保留給「呼叫端自己掌握 id」的情境（測試 fixture、搬資料）。
     async fn put_resolution_candidate(
         &self,
         candidate: &ResolutionCandidate,
     ) -> Result<(), StorageError>;
+    /// 依自然鍵 `(entity_a_id, entity_b_id, method)` upsert 一筆候選，回傳**資料庫裡
+    /// 實際存著的那一列**（ADR-018 M-a）。
+    ///
+    /// | 既有列 | 行為 |
+    /// |---|---|
+    /// | 沒有 | 以傳入值插入（`id`／`status`／`created_at` 都用傳入值） |
+    /// | `status = pending` | **只更新 `score`、`evidence`**；`id`／`status`／`created_at`／`reviewed_at` 保留既有值 |
+    /// | 已被處理（`confirmed`／`rejected`／`auto_confirmed`） | **完全不動**，回傳既有列 |
+    ///
+    /// 為什麼這樣設計：
+    /// * `id` 保持第一次寫入的值——Review 畫面、稽核、`ai_runs.input_reference`
+    ///   都可能持有這個 id，換 id 等於讓外部參照失效。
+    /// * 已處理的不覆寫——重跑 resolver 不能把人審過的 `rejected` 打回 `pending`，
+    ///   也不能偷偷改掉審核當下看到的分數與證據。
+    /// * 表上**沒有 `updated_at` 欄位**（migration 0007），所以「最後一次刷新時間」
+    ///   不記錄；要加需要 migration。
+    ///
+    /// 回傳列的 `id` 不等於傳入的 `id` 代表「既有列」（呼叫端每次都產生新的 v7 id）；
+    /// 再看 `status` 分辨是刷新了 pending 還是已處理而沒動。
+    ///
+    /// `entity_a_id < entity_b_id` 仍由 CHECK 強制，反向傳入回
+    /// [`StorageError::ConstraintViolation`]，不會自動排序——理由同
+    /// [`RelationalStore::put_resolution_candidate`]：讓「呼叫端忘了排序」的 bug 浮出來。
+    async fn upsert_resolution_candidate(
+        &self,
+        candidate: &ResolutionCandidate,
+    ) -> Result<ResolutionCandidate, StorageError>;
     async fn get_resolution_candidate(
         &self,
         id: ResolutionCandidateId,
     ) -> Result<Option<ResolutionCandidate>, StorageError>;
-    /// 依 `id` 遞減、cursor 分頁列出候選，可依 `status` 過濾（`None` = 不過濾）。
+    /// 依 `id` 遞減、cursor 分頁列出候選，可依 `status`、`method` 過濾
+    /// （`None` = 不過濾；`method` 是精確比對）。全域待審佇列
+    /// `GET /api/v1/resolution-candidates` 的資料來源。
     ///
     /// 過濾**在 SQL 裡做**，理由同 [`RelationalStore::list_jobs_by_status`]：
     /// Resolution Review 問的是「還有幾筆 pending」，取回最新一頁再在程式端 filter
@@ -961,6 +994,7 @@ pub trait RelationalStore: HealthProvider {
     async fn list_resolution_candidates(
         &self,
         status: Option<ResolutionStatus>,
+        method: Option<&str>,
         after: Option<ResolutionCandidateId>,
         limit: u32,
     ) -> Result<Vec<ResolutionCandidate>, StorageError>;
@@ -995,6 +1029,32 @@ pub trait RelationalStore: HealthProvider {
         status: ResolutionStatus,
         reviewed_at: DateTime<Utc>,
     ) -> Result<bool, StorageError>;
+
+    /// Compare-and-set 版的狀態更新：只有目前 `status == expected` 才改。
+    ///
+    /// 人工 approve／reject 用這支（ADR-018 M-a）：兩個審核者同時按下去，
+    /// 只有一個會拿到 `true`，另一個拿到 `false` 後回 409，不會互相覆寫。
+    /// `false` 同時涵蓋「id 不存在」與「狀態已經不是 expected」，呼叫端要再讀一次分辨。
+    async fn update_resolution_candidate_status_if(
+        &self,
+        id: ResolutionCandidateId,
+        expected: ResolutionStatus,
+        status: ResolutionStatus,
+        reviewed_at: DateTime<Utc>,
+    ) -> Result<bool, StorageError>;
+
+    /// 把一對 Entity 之間**所有 `pending`** 的候選（不論 method）改成 `status`，
+    /// 回傳改到的列數。`a`／`b` 順序不拘，adapter 自己排序。
+    ///
+    /// merge 成功時在同一筆交易裡呼叫（ADR-018 M-a）：人工 merge → `confirmed`、
+    /// 自動核准 → `auto_confirmed`。已處理的列不動。
+    async fn update_pending_resolution_candidates_for_pair(
+        &self,
+        a: EntityId,
+        b: EntityId,
+        status: ResolutionStatus,
+        reviewed_at: DateTime<Utc>,
+    ) -> Result<u64, StorageError>;
 
     /// 依主鍵 upsert 一筆 merge 紀錄。
     ///

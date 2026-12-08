@@ -53,6 +53,9 @@ Neo4j 沒接上時這個欄位是 `None`，**只有**
 | POST | `/api/v1/entities/{id}/resolve` | operator | 200（這次新寫入的候選；不含 graph_context） |
 | POST | `/api/v1/entities/{id}/resolve/graph-context` | operator | 200（這次新寫入的 graph_context 候選；Neo4j 沒接上回 503） |
 | GET | `/api/v1/entities/{id}/resolution-candidates` | viewer | 200（cursor 分頁，`?status=`） |
+| GET | `/api/v1/resolution-candidates` | viewer | 200（全域待審佇列；cursor 分頁，`?status=`、`?method=`） |
+| POST | `/api/v1/resolution-candidates/{id}/approve` | operator | 200（執行 merge＋候選 confirmed，見 `merge.md`） |
+| POST | `/api/v1/resolution-candidates/{id}/reject` | operator | 200（pending → rejected） |
 
 Entity 不存在回 404。成功與失敗都寫稽核
 （`entity.resolve`／`entity.resolve_graph_context`）。
@@ -71,9 +74,18 @@ ResolverService<S: RelationalStore, E: EmbeddingProvider>
 - `resolve_entity` 先 `get_entity`。找不到回 `ResolverError::EntityNotFound`，不 panic。
 - 聚合順序：`normalized_name` → `alias` → `domain` → `semantic_similarity` → `account_handle`。
   **不含** `graph_context`（見下方 `GraphContextResolver`）。
-- 組好的 candidate 經 `persist_candidate` 寫入。`StorageError::Conflict`
-  （同一對同一方法已存在）視為已處理：記一行 log、continue，不讓整次 resolve 失敗。
-  其他 storage 錯誤用 `?` 往上傳播。
+- 組好的 candidate 經 `persist_candidate` 寫入，底層是
+  `upsert_resolution_candidate`（依 `(a, b, method)` upsert，ADR-018 M-a），回
+  `PersistOutcome`：
+  - `Inserted`：第一次出現，以傳入值插入。
+  - `Refreshed`：既有列仍 pending，**score／evidence 刷新為這次的值**，`id` 沿用第一次的。
+  - `AlreadyReviewed`：既有列已被人工或自動處理（confirmed／rejected／auto_confirmed），
+    **完全不動**——重跑不會把人審過的打回 pending、也不會改掉審核時看到的分數。
+
+  HTTP 回應只含 `Inserted`（維持「這次新寫入」的契約）。
+  ADR-018 之前這裡用 `put_resolution_candidate`（`ON CONFLICT (id)`），每次新 id，
+  重跑必撞 `(a,b,method)` UNIQUE 回 `Conflict` 被吞掉，score／evidence 永遠不更新。
+  現在 `Conflict` **不再吞**，所有 storage 錯誤用 `?` 往上傳播。
 - `check_normalized_name`／`check_alias`／`check_domain`／`check_semantic_similarity`／
   `check_graph_context`／`check_account_handle` **不寫 store**，只組候選；寫入由
   `resolve_entity`／`resolve_semantic_similarity`／`GraphContextResolver::resolve`
@@ -388,7 +400,7 @@ resolution_candidate_from_identifier_conflict(
 **entity-worker 是第一個呼叫端。** `upsert_entity` 對 Domain／Ip／Url／Email／CVE
 以及 Account（per-platform `{platform}_handle`）寫 `entity_identifiers`，
 撞到 `(namespace, normalized_value)` UNIQUE 時呼叫這個
-helper 再 `put_resolution_candidate`。這**不是** `ResolverService::resolve_entity`
+helper 再 `upsert_resolution_candidate`。這**不是** `ResolverService::resolve_entity`
 裡的掃描式方法——掃描式 `exact_identifier` 還沒做，不要把「寫入衝突會產候選」
 理解成「resolve_entity 已經會跑 exact identifier」。
 
@@ -396,7 +408,7 @@ helper 再 `put_resolution_candidate`。這**不是** `ResolverService::resolve_
 
 | 變體 | 何時 |
 |---|---|
-| `ResolverError::Storage` | 底層 `StorageError`（Conflict 在 persist 路徑已被吃掉） |
+| `ResolverError::Storage` | 底層 `StorageError`（含 `Conflict`——upsert 之後還撞衝突代表異常，不再吞） |
 | `ResolverError::EntityNotFound` | `resolve_entity`／`resolve_semantic_similarity`／`GraphContextResolver::resolve` 的 id 在 store 裡沒有對應列 |
 
 ## 測試策略
@@ -404,13 +416,14 @@ helper 再 `put_resolution_candidate`。這**不是** `ResolverService::resolve_
 單元測試用 crate 內的記憶體 `RelationalStore` double，不打真實 PostgreSQL／SQLite。
 理由：
 
-- `normalized_name` 的比對、skip-self、Conflict 不中斷，都是這個 crate 的邏輯，
+- `normalized_name` 的比對、skip-self、重跑 upsert（刷新 pending、不動已處理）、
+  非預期 Conflict 往上傳播，都是這個 crate 的邏輯，
   不是 adapter 的 SQL。
 - skip-self 必須能種「同 type 同名的第二個 Entity」來證明是程式跳過、
   不是碰巧查不到——真實 DB 的自然鍵 unique index 不允許這種列存在。
 - `check_domain` 用 Relationship 種子模擬「Email A → Domain X」「Email B → Domain X」，
   不需要 identifier UNIQUE 的假衝突。
-- adapter 對 `find_entity_by_normalized_name`、`put_resolution_candidate`、
+- adapter 對 `find_entity_by_normalized_name`、`upsert_resolution_candidate`、
   `list_relationships_by_object` 的契約已由 `storage-core::conformance` 覆蓋。
 - `resolve_entity` 聚合測試注入 `MockEmbeddingProvider::unsupported()`，
   讓 semantic 回空，不干擾 normalized_name／alias 斷言。`graph_context` 已不在

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use chrono::{TimeZone, Utc};
 use core_model::{
     Entity, EntityAlias, EntityExtraction, EntityId, EntityIdentifier, EntityType, Relationship,
-    RelationshipEvidence, RelationshipType,
+    RelationshipEvidence, RelationshipType, ResolutionCandidate, ResolutionStatus,
 };
 use merge::{MERGE_REF_CAP, MergeError, MergeService};
 use serde_json::json;
@@ -485,5 +485,184 @@ async fn undo_twice_is_rejected() {
     assert!(
         matches!(err, MergeError::AlreadyUndone { id, .. } if id == history.id),
         "實際：{err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ADR-018 M-a：merge 與 resolution candidate 的狀態同步
+// ---------------------------------------------------------------------------
+
+fn rc(a: EntityId, b: EntityId, method: &str) -> ResolutionCandidate {
+    let (entity_a_id, entity_b_id) = ResolutionCandidate::ordered_pair(a, b);
+    ResolutionCandidate {
+        id: Uuid::now_v7(),
+        entity_a_id,
+        entity_b_id,
+        score: 0.5,
+        method: method.into(),
+        evidence: json!({}),
+        status: ResolutionStatus::Pending,
+        created_at: ts(),
+        reviewed_at: None,
+    }
+}
+
+async fn status_of(h: &Harness, id: Uuid) -> ResolutionStatus {
+    h.db.get_resolution_candidate(id)
+        .await
+        .unwrap()
+        .expect("candidate")
+        .status
+}
+
+#[tokio::test]
+async fn manual_merge_confirms_pair_pending_and_leaves_others() {
+    let h = open_harness().await;
+    let survivor = entity("sync-surv", EntityType::Organization);
+    let merged = entity("sync-merged", EntityType::Organization);
+    let third = entity("sync-third", EntityType::Organization);
+    for e in [&survivor, &merged, &third] {
+        h.db.put_entity(e).await.unwrap();
+    }
+    let pair_a = rc(survivor.id, merged.id, "alias");
+    let pair_b = rc(merged.id, survivor.id, "domain");
+    let mut pair_rejected = rc(survivor.id, merged.id, "normalized_name");
+    pair_rejected.status = ResolutionStatus::Rejected;
+    let loser_other = rc(merged.id, third.id, "alias");
+    for c in [&pair_a, &pair_b, &pair_rejected, &loser_other] {
+        h.db.put_resolution_candidate(c).await.unwrap();
+    }
+
+    h.service
+        .execute_merge(survivor.id, merged.id, "test".into(), "tester".into())
+        .await
+        .expect("merge");
+
+    assert_eq!(status_of(&h, pair_a.id).await, ResolutionStatus::Confirmed);
+    assert_eq!(status_of(&h, pair_b.id).await, ResolutionStatus::Confirmed);
+    assert_eq!(
+        status_of(&h, pair_rejected.id).await,
+        ResolutionStatus::Rejected,
+        "已處理的不能被 merge 改寫"
+    );
+    assert_eq!(
+        status_of(&h, loser_other.id).await,
+        ResolutionStatus::Pending,
+        "loser 與其他實體的候選刻意保留 Pending"
+    );
+    let reviewed =
+        h.db.get_resolution_candidate(pair_a.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(reviewed.reviewed_at.is_some());
+}
+
+#[tokio::test]
+async fn auto_merge_marks_pair_auto_confirmed() {
+    let h = open_harness().await;
+    let survivor = entity("sync-auto-surv", EntityType::Organization);
+    let merged = entity("sync-auto-merged", EntityType::Organization);
+    h.db.put_entity(&survivor).await.unwrap();
+    h.db.put_entity(&merged).await.unwrap();
+    let c = rc(survivor.id, merged.id, "exact_identifier");
+    h.db.put_resolution_candidate(&c).await.unwrap();
+    h.service
+        .execute_merge_with_audit(
+            survivor.id,
+            merged.id,
+            "auto".into(),
+            "resolver:auto_confirm".into(),
+            Some(json!({"version": 1})),
+        )
+        .await
+        .expect("merge");
+    assert_eq!(status_of(&h, c.id).await, ResolutionStatus::AutoConfirmed);
+}
+
+#[tokio::test]
+async fn failed_merge_leaves_candidates_pending() {
+    let h = open_harness().await;
+    let survivor = entity("sync-fail-surv", EntityType::Organization);
+    let merged = entity("sync-fail-merged", EntityType::Organization);
+    h.db.put_entity(&survivor).await.unwrap();
+    h.db.put_entity(&merged).await.unwrap();
+    let c = rc(survivor.id, merged.id, "alias");
+    h.db.put_resolution_candidate(&c).await.unwrap();
+    // 超過 MERGE_REF_CAP 的 alias 讓交易內中止。
+    for i in 0..MERGE_REF_CAP {
+        h.db.put_entity_alias(&alias(merged.id, &format!("cap-{i}")))
+            .await
+            .unwrap();
+    }
+    let err = h
+        .service
+        .execute_merge(survivor.id, merged.id, "x".into(), "t".into())
+        .await
+        .expect_err("應中止");
+    assert!(
+        matches!(err, MergeError::CollectionTruncated { .. }),
+        "{err:?}"
+    );
+    assert_eq!(status_of(&h, c.id).await, ResolutionStatus::Pending);
+}
+
+#[tokio::test]
+async fn merge_for_candidate_confirms_and_merges_atomically() {
+    let h = open_harness().await;
+    let survivor = entity("approve-surv", EntityType::Person);
+    let merged = entity("approve-merged", EntityType::Person);
+    h.db.put_entity(&survivor).await.unwrap();
+    h.db.put_entity(&merged).await.unwrap();
+    let c = rc(survivor.id, merged.id, "account_handle");
+    h.db.put_resolution_candidate(&c).await.unwrap();
+
+    let history = h
+        .service
+        .execute_merge_for_candidate(c.id, survivor.id, merged.id, "ok".into(), "op".into())
+        .await
+        .expect("approve merge");
+    assert_eq!(history.survivor_id, survivor.id);
+    assert_eq!(status_of(&h, c.id).await, ResolutionStatus::Confirmed);
+
+    // 同一筆再 approve：候選已非 Pending → CandidateNotPending（而非重做 merge）。
+    let again = h
+        .service
+        .execute_merge_for_candidate(c.id, survivor.id, merged.id, "ok".into(), "op".into())
+        .await
+        .expect_err("第二次應失敗");
+    assert!(
+        matches!(
+            again,
+            MergeError::CandidateNotPending { .. } | MergeError::AlreadyMerged { .. }
+        ),
+        "{again:?}"
+    );
+}
+
+#[tokio::test]
+async fn merge_for_candidate_rolls_back_when_candidate_not_pending() {
+    let h = open_harness().await;
+    let survivor = entity("cas-surv", EntityType::Person);
+    let merged = entity("cas-merged", EntityType::Person);
+    h.db.put_entity(&survivor).await.unwrap();
+    h.db.put_entity(&merged).await.unwrap();
+    let mut c = rc(survivor.id, merged.id, "alias");
+    c.status = ResolutionStatus::Rejected;
+    h.db.put_resolution_candidate(&c).await.unwrap();
+
+    let err = h
+        .service
+        .execute_merge_for_candidate(c.id, survivor.id, merged.id, "x".into(), "op".into())
+        .await
+        .expect_err("候選已 Rejected");
+    assert!(
+        matches!(err, MergeError::CandidateNotPending { .. }),
+        "{err:?}"
+    );
+    let still = h.db.get_entity(merged.id).await.unwrap().unwrap();
+    assert!(
+        still.merged_into.is_none(),
+        "CAS 失敗必須整筆回滾，不能 merge"
     );
 }

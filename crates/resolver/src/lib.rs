@@ -67,15 +67,15 @@ mod service;
 
 pub use ai_quota::RelationalAiBudget;
 pub use auto_approval::{
-    AutoApprovalConfig, AutoApprovalEvaluator, AutoApprovalOutcome,
-    group_candidates_for_auto_approval,
+    AutoApprovalConfig, AutoApprovalEvaluator, AutoApprovalOutcome, EligibleMethodsCheck,
+    group_candidates_for_auto_approval, inspect_eligible_methods, vet_eligible_methods,
 };
 pub use conflict::resolution_candidate_from_identifier_conflict;
 pub use error::ResolverError;
 pub use graph_context::check_graph_context;
 pub use graph_context_resolver::GraphContextResolver;
 pub use identifier_methods::{check_account_handle, check_alias, check_domain};
-pub use persist::persist_candidate;
+pub use persist::{PersistOutcome, persist_candidate};
 pub use semantic::check_semantic_similarity;
 pub use service::{
     ALL_ENTITY_TYPES, GRAPH_CONTEXT_THRESHOLD, ResolverService, SEMANTIC_SIMILARITY_THRESHOLD,

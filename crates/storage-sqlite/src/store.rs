@@ -2449,6 +2449,65 @@ impl RelationalStore for SqliteEmbeddedStore {
         Ok(())
     }
 
+    async fn upsert_resolution_candidate(
+        &self,
+        candidate: &ResolutionCandidate,
+    ) -> Result<ResolutionCandidate, StorageError> {
+        // 語意同 PostgreSQL adapter：只有既有列仍是 pending 才刷新 score／evidence，
+        // 已處理的列 WHERE 不成立、RETURNING 回零列，再讀一次既有列。
+        let pending = encode_enum(&ResolutionStatus::Pending)?;
+        let row = sqlx::query(
+            r#"
+            INSERT INTO resolution_candidates (
+                id, entity_a_id, entity_b_id, score, method, evidence, status,
+                created_at, reviewed_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+            ON CONFLICT (entity_a_id, entity_b_id, method) DO UPDATE SET
+                score = excluded.score,
+                evidence = excluded.evidence
+            WHERE resolution_candidates.status = ?10
+            RETURNING *
+            "#,
+        )
+        .bind(uuid_text(candidate.id))
+        .bind(uuid_text(candidate.entity_a_id))
+        .bind(uuid_text(candidate.entity_b_id))
+        .bind(candidate.score)
+        .bind(&candidate.method)
+        .bind(json_text(&candidate.evidence))
+        .bind(encode_enum(&candidate.status)?)
+        .bind(rfc3339(candidate.created_at))
+        .bind(opt_rfc3339(candidate.reviewed_at))
+        .bind(pending)
+        .fetch_optional(self.conn().await?.as_mut())
+        .await
+        .map_err(map_sqlx)?;
+        if let Some(row) = row {
+            return mapping::resolution_candidate(&row);
+        }
+        let row = sqlx::query(
+            r#"
+            SELECT * FROM resolution_candidates
+            WHERE entity_a_id = ?1 AND entity_b_id = ?2 AND method = ?3
+            "#,
+        )
+        .bind(uuid_text(candidate.entity_a_id))
+        .bind(uuid_text(candidate.entity_b_id))
+        .bind(&candidate.method)
+        .fetch_optional(self.conn().await?.as_mut())
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| StorageError::Unknown {
+            backend: "sqlite",
+            message: format!(
+                "upsert resolution_candidate 時 (a,b,method) 衝突但讀不到既有列 \
+                 （{}, {}, {}）。可能被並行刪除，請重試",
+                candidate.entity_a_id, candidate.entity_b_id, candidate.method
+            ),
+        })?;
+        mapping::resolution_candidate(&row)
+    }
+
     async fn get_resolution_candidate(
         &self,
         id: ResolutionCandidateId,
@@ -2464,6 +2523,7 @@ impl RelationalStore for SqliteEmbeddedStore {
     async fn list_resolution_candidates(
         &self,
         status: Option<ResolutionStatus>,
+        method: Option<&str>,
         after: Option<ResolutionCandidateId>,
         limit: u32,
     ) -> Result<Vec<ResolutionCandidate>, StorageError> {
@@ -2473,6 +2533,7 @@ impl RelationalStore for SqliteEmbeddedStore {
             SELECT * FROM resolution_candidates
             WHERE (?1 IS NULL OR id < ?1)
               AND (?2 IS NULL OR status = ?2)
+              AND (?4 IS NULL OR method = ?4)
             ORDER BY id DESC
             LIMIT ?3
             "#,
@@ -2480,6 +2541,7 @@ impl RelationalStore for SqliteEmbeddedStore {
         .bind(opt_uuid_text(after))
         .bind(status)
         .bind(clamp_limit(limit))
+        .bind(method)
         .fetch_all(self.conn().await?.as_mut())
         .await
         .map_err(map_sqlx)?;
@@ -2530,6 +2592,54 @@ impl RelationalStore for SqliteEmbeddedStore {
         .await
         .map_err(map_sqlx)?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn update_resolution_candidate_status_if(
+        &self,
+        id: ResolutionCandidateId,
+        expected: ResolutionStatus,
+        status: ResolutionStatus,
+        reviewed_at: DateTime<Utc>,
+    ) -> Result<bool, StorageError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE resolution_candidates SET status = ?3, reviewed_at = ?4
+            WHERE id = ?1 AND status = ?2
+            "#,
+        )
+        .bind(uuid_text(id))
+        .bind(encode_enum(&expected)?)
+        .bind(encode_enum(&status)?)
+        .bind(rfc3339(reviewed_at))
+        .execute(self.conn().await?.as_mut())
+        .await
+        .map_err(map_sqlx)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn update_pending_resolution_candidates_for_pair(
+        &self,
+        a: EntityId,
+        b: EntityId,
+        status: ResolutionStatus,
+        reviewed_at: DateTime<Utc>,
+    ) -> Result<u64, StorageError> {
+        let (a, b) = ResolutionCandidate::ordered_pair(a, b);
+        let result = sqlx::query(
+            r#"
+            UPDATE resolution_candidates SET status = ?3, reviewed_at = ?4
+            WHERE entity_a_id = ?1 AND entity_b_id = ?2 AND status = ?5
+            "#,
+        )
+        .bind(uuid_text(a))
+        .bind(uuid_text(b))
+        .bind(encode_enum(&status)?)
+        .bind(rfc3339(reviewed_at))
+        .bind(encode_enum(&ResolutionStatus::Pending)?)
+        .execute(self.conn().await?.as_mut())
+        .await
+        .map_err(map_sqlx)?;
+        Ok(result.rows_affected())
     }
 
     async fn put_merge_history(&self, history: &MergeHistory) -> Result<(), StorageError> {

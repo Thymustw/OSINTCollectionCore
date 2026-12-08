@@ -83,7 +83,7 @@ SQLite 比的是 UUID 的**文字**形式，PG 比的是 16 個位元組。兩�
 應該去建一筆 `resolution_candidate`；**吞掉的話識別碼會少記一筆而且毫無跡象**。
 組候選用 `resolver::resolution_candidate_from_identifier_conflict`（純函式，不寫 store）。
 entity-worker 是第一個呼叫端：`upsert_entity` 收到 `Conflict` 後查 owner、組候選、
-`put_resolution_candidate`。候選本身再撞 `Conflict`（同一對同一方法已存在）視為正常。
+`upsert_resolution_candidate`（依 `(a, b, method)` upsert，同一對已存在時沿用原 id，ADR-018 M-a）。
 見 `docs/developer/entity-worker.md` 與 `docs/developer/resolver.md`。
 
 ### `namespace` 與 V0.1 報告 T10
@@ -250,11 +250,10 @@ JSON schema 由 `resolver::auto_approval` 定義（`core-model` 不 import
 `NULL` = 人工 merge（向下相容）。自動核准 merge 的 `auto_approval_audit` 非 `NULL`，
 包含觸發方法、分數、當時門檻快照，以及（若走 LLM 路徑）完整 prompt 與回應。
 
-對應 `RelationalStore::update_resolution_candidate_status`：更新一筆
-resolution candidate 的 `status`（`Pending` → `AutoConfirmed`）與 `reviewed_at`，
-回 `true`／`false`（比照 `mark_replayed`，id 不存在不是 `NotFound`）。
-生產呼叫端是 `resolver::auto_approval::AutoApprovalEvaluator::mark_candidates_auto_confirmed`，
-在 merge 成功後批次更新這對 Entity 的所有 Pending 候選。
+自動核准 merge 後，這對 Entity 的所有 pending 候選在 **merge 的同一筆交易**裡由
+`RelationalStore::update_pending_resolution_candidates_for_pair` 標成 `AutoConfirmed`
+（人工 merge 標 `Confirmed`）。ADR-018 M-a 之前是 merge commit 後在交易外逐筆呼叫
+`update_resolution_candidate_status`，已移除。
 
 設定在 `config/default.toml` 的 `[auto_approval]`（`AutoApprovalSection`，
 巢狀 `[auto_approval.llm]` 對應 `AutoApprovalLlmSection`），

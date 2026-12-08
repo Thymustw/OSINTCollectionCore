@@ -419,6 +419,7 @@ fn build_worker(stack: &Stack) -> TestWorker {
                 llm_max_tokens: 16,
                 enable_reasoning: false,
                 priority: ai_gateway::Priority::P3,
+                eligible_methods: core_config::AutoApprovalSection::default().eligible_methods,
             },
         },
     )

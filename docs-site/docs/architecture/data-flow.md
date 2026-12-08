@@ -183,7 +183,7 @@ Redpanda 上共有 29 個主題（topic）。以下按功能分類，並標明�
 
 **搜尋索引用 Document ID 當 `_id`。** OpenSearch 的 `_id` 就是 `Document.id`，重送事件是覆寫而不是新增。
 
-**osint-graph-worker 在成功或優雅跳過後才提交 offset。** 失敗不提交，下次重跑同一則事件。
+**投影服務在處理完才提交 offset。** osint-graph-worker、osint-indexer、osint-embedding-worker、osint-chunk-embedder 遇到暫時性錯誤（資料庫、圖資料庫、搜尋引擎或推論服務暫時連不上、逾時）時，會等一下再重試**同一則**（間隔從 1 秒加倍到最多 30 秒），不放棄、也不先處理後面的事件，所以不會漏掉。資料本身壞掉、重試也不會好的事件，記進失敗事件紀錄（`GET /api/v1/ops/failed-events`）後繼續。
 
 ---
 

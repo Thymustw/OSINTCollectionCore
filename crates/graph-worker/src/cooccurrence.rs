@@ -142,7 +142,8 @@ pub(crate) enum PairOutcome {
 
 /// 把一則（已驗過的）事件的每一對投影進圖。循序、不 spawn。
 ///
-/// 任何 `StorageError` 直接往上丟：呼叫端不 commit offset，整則重送——每對都是冪等的
+/// 任何 `StorageError` 直接往上丟：暫時性的由呼叫端 `retry_in_place` 原地重做整則（KNOWN_GAPS §32），
+/// 永久性的寫 failed_events 後提交——每對都是冪等的
 /// upsert／delete，重做已完成的對不會出錯。
 pub async fn apply_cooccurrence_changed<R, G>(
     store: &R,

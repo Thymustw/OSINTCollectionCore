@@ -24,17 +24,21 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use merge::MergeError;
 use resolver::{ResolverError, group_candidates_for_auto_approval};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use core_model::{MergeHistory, ResolutionCandidate, ResolutionStatus};
+use core_model::{
+    MergeHistory, ResolutionCandidate, ResolutionStatus, ReviewDecision, review_transition,
+};
 use core_security::{Permission, Principal};
 
 use crate::error::ApiError;
 use crate::extractors::ClientIp;
 use crate::pagination::{CursorPage, Pagination};
-use crate::resources::{AuditEvent, audit, rejected_metadata, storage_error, store};
+use crate::resources::{
+    AuditEvent, audit, rejected_metadata, storage_error, store, validate_optional_text,
+};
 use crate::state::{
     AppState, SharedAutoApprovalState, SharedGraphContextResolver, SharedMergeService,
     SharedResolverService,
@@ -49,6 +53,11 @@ pub const AUDIT_ENTITY_RESOLVE: &str = "entity.resolve";
 pub const AUDIT_ENTITY_RESOLVE_GRAPH_CONTEXT: &str = "entity.resolve_graph_context";
 pub const AUDIT_ENTITY_MERGE: &str = "entity.merge";
 pub const AUDIT_MERGE_UNDO: &str = "merge.undo";
+pub const AUDIT_RESOLUTION_CANDIDATE_APPROVE: &str = "resolution_candidate.approve";
+pub const AUDIT_RESOLUTION_CANDIDATE_REJECT: &str = "resolution_candidate.reject";
+const RESOURCE_RESOLUTION_CANDIDATE: &str = "resolution_candidate";
+/// approve／reject 的 `reason` 上限（字元）。
+const REVIEW_REASON_MAX: usize = 1000;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResolutionCandidateQuery {
@@ -56,6 +65,46 @@ pub struct ResolutionCandidateQuery {
     pub limit: Option<u32>,
     /// `pending`／`confirmed`／`rejected`／`auto_confirmed`。省略 = 不過濾。
     pub status: Option<ResolutionStatus>,
+}
+
+/// `GET /api/v1/resolution-candidates` 的 query（全域待審佇列）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct GlobalResolutionCandidateQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+    /// 省略 = 不過濾。待審佇列用 `status=pending`。
+    pub status: Option<ResolutionStatus>,
+    /// 精確比對 method 名稱，例如 `exact_identifier`。省略 = 不過濾。
+    pub method: Option<String>,
+}
+
+/// `POST /api/v1/resolution-candidates/{id}/approve` 的 body。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveResolutionCandidateBody {
+    /// 留下來的那一端，必須是這筆候選的 `entity_a_id` 或 `entity_b_id`。
+    /// **必填**：比照 `POST /entities/merge` 由人決定誰存活，不替使用者猜
+    /// （Entity id 多是 UUID v5 自然鍵，大小順序沒有「較早／較可信」的意義）。
+    pub survivor_id: Uuid,
+    /// 省略時自動帶「核准 resolution candidate {id}（method、score）」。
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v1/resolution-candidates/{id}/reject` 的 body（可整個省略）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RejectResolutionCandidateBody {
+    /// 駁回理由。表上沒有理由欄位，只寫進稽核 metadata。
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// approve 的回應：結案後的候選＋這次 merge 的紀錄。
+#[derive(Debug, Clone, Serialize)]
+pub struct ApproveResolutionCandidateResponse {
+    pub candidate: ResolutionCandidate,
+    pub merge_history: MergeHistory,
 }
 
 /// `POST /api/v1/entities/merge` 的 body。
@@ -108,7 +157,8 @@ fn merge_error(err: MergeError) -> ApiError {
         }
         MergeError::AlreadyMerged { .. }
         | MergeError::AlreadyUndone { .. }
-        | MergeError::SurvivorLaterMerged { .. } => ApiError::conflict(err.to_string()),
+        | MergeError::SurvivorLaterMerged { .. }
+        | MergeError::CandidateNotPending { .. } => ApiError::conflict(err.to_string()),
         MergeError::CollectionTruncated { .. }
         | MergeError::ReferenceMissing { .. }
         | MergeError::UnknownReferenceTable { .. }
@@ -496,4 +546,249 @@ pub async fn list_merge_history(
         .await
         .map_err(storage_error)?;
     Ok(Json(history))
+}
+
+/// `GET /api/v1/resolution-candidates`。viewer 以上。
+///
+/// 全域 Resolution Review 佇列（ADR-018 M-a）：依 `id` 遞減、cursor 分頁，
+/// 可依 `status`、`method` 過濾。過濾在 SQL 裡做。
+pub async fn list_all_resolution_candidates(
+    State(state): State<AppState>,
+    principal: Principal,
+    Query(query): Query<GlobalResolutionCandidateQuery>,
+) -> Result<Json<CursorPage<ResolutionCandidate>>, ApiError> {
+    principal.role.require(Permission::Read)?;
+    let store = store(&state)?;
+    let (after, limit) = Pagination {
+        cursor: query.cursor.clone(),
+        limit: query.limit,
+    }
+    .decode()?;
+    let method = query
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let items = store
+        .list_resolution_candidates(query.status, method, after, limit)
+        .await
+        .map_err(storage_error)?;
+    Ok(Json(CursorPage::from_items(items, limit, |c| c.id)))
+}
+
+/// 讀候選並套用狀態轉移規則：不存在 → 404；非 Pending → 409。
+async fn load_reviewable(
+    state: &AppState,
+    id: Uuid,
+    decision: ReviewDecision,
+) -> Result<ResolutionCandidate, ApiError> {
+    let candidate = store(state)?
+        .get_resolution_candidate(id)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "找不到 resolution candidate `{id}`。請用 GET /api/v1/resolution-candidates 確認 id"
+            ))
+        })?;
+    review_transition(candidate.status, decision).map_err(|current| {
+        ApiError::conflict(format!(
+            "resolution candidate `{id}` 目前是 {current:?}，只有 pending 能核准或駁回。\
+             要推翻已確認的合併請用 POST /api/v1/merge-history/{{id}}/undo"
+        ))
+    })?;
+    Ok(candidate)
+}
+
+/// `POST /api/v1/resolution-candidates/{id}/approve`。operator 以上（與 `POST /entities/merge` 同級）。
+///
+/// **approve = merge**：在同一筆交易裡把候選 `Pending → Confirmed` 並執行 merge
+/// （`survivor_id` 留下、另一端被併掉）。merge 同時把這一對其他 method 的 pending
+/// 候選也結案成 Confirmed。merge 失敗（型別不同、已被併掉、參照過多…）整筆回滾，
+/// 候選維持 Pending。
+pub async fn approve_resolution_candidate(
+    State(state): State<AppState>,
+    principal: Principal,
+    ip: ClientIp,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ApproveResolutionCandidateBody>,
+) -> Result<Json<ApproveResolutionCandidateResponse>, ApiError> {
+    principal.role.require(Permission::Write)?;
+    let result = approve_inner(&state, &principal, id, &body).await;
+    let base = json!({ "survivor_id": body.survivor_id });
+    match result {
+        Ok(response) => {
+            audit(
+                &state,
+                &principal,
+                &ip,
+                AuditEvent {
+                    action: AUDIT_RESOLUTION_CANDIDATE_APPROVE,
+                    resource_type: RESOURCE_RESOLUTION_CANDIDATE,
+                    resource_id: Some(id.to_string()),
+                    outcome: "success",
+                    metadata: json!({
+                        "survivor_id": response.merge_history.survivor_id,
+                        "merged_id": response.merge_history.merged_id,
+                        "merge_history_id": response.merge_history.id,
+                        "method": response.candidate.method,
+                        "score": response.candidate.score,
+                        "reason": response.merge_history.reason,
+                    }),
+                },
+            )
+            .await;
+            Ok(Json(response))
+        }
+        Err(err) => {
+            audit(
+                &state,
+                &principal,
+                &ip,
+                AuditEvent {
+                    action: AUDIT_RESOLUTION_CANDIDATE_APPROVE,
+                    resource_type: RESOURCE_RESOLUTION_CANDIDATE,
+                    resource_id: Some(id.to_string()),
+                    outcome: "rejected",
+                    metadata: rejected_metadata(&err, base),
+                },
+            )
+            .await;
+            Err(err)
+        }
+    }
+}
+
+async fn approve_inner(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+    body: &ApproveResolutionCandidateBody,
+) -> Result<ApproveResolutionCandidateResponse, ApiError> {
+    let reason = validate_optional_text("reason", body.reason.clone(), REVIEW_REASON_MAX)?;
+    let candidate = load_reviewable(state, id, ReviewDecision::Approve).await?;
+    let merged_id = if body.survivor_id == candidate.entity_a_id {
+        candidate.entity_b_id
+    } else if body.survivor_id == candidate.entity_b_id {
+        candidate.entity_a_id
+    } else {
+        return Err(ApiError::bad_request(format!(
+            "survivor_id `{}` 不是這筆候選的任一端（entity_a_id={}、entity_b_id={}）",
+            body.survivor_id, candidate.entity_a_id, candidate.entity_b_id
+        )));
+    };
+    let reason = reason.unwrap_or_else(|| {
+        format!(
+            "核准 resolution candidate {id}（method={}，score={}）",
+            candidate.method, candidate.score
+        )
+    });
+    let merge = merge_service(state)?;
+    let history = merge
+        .execute_merge_for_candidate(
+            id,
+            body.survivor_id,
+            merged_id,
+            reason,
+            principal.subject.clone(),
+        )
+        .await
+        .map_err(merge_error)?;
+    let candidate = store(state)?
+        .get_resolution_candidate(id)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| ApiError::internal("merge 已完成但讀不到剛核准的 resolution candidate"))?;
+    Ok(ApproveResolutionCandidateResponse {
+        candidate,
+        merge_history: history,
+    })
+}
+
+/// `POST /api/v1/resolution-candidates/{id}/reject`。operator 以上。
+///
+/// `Pending → Rejected`，用 compare-and-set 更新：兩人同時審，後到的拿 409。
+/// body 可省略；`reason` 只進稽核（表上沒有理由欄位）。
+pub async fn reject_resolution_candidate(
+    State(state): State<AppState>,
+    principal: Principal,
+    ip: ClientIp,
+    Path(id): Path<Uuid>,
+    body: Option<Json<RejectResolutionCandidateBody>>,
+) -> Result<Json<ResolutionCandidate>, ApiError> {
+    principal.role.require(Permission::Write)?;
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let result = reject_inner(&state, id, &body).await;
+    match result {
+        Ok((candidate, reason)) => {
+            audit(
+                &state,
+                &principal,
+                &ip,
+                AuditEvent {
+                    action: AUDIT_RESOLUTION_CANDIDATE_REJECT,
+                    resource_type: RESOURCE_RESOLUTION_CANDIDATE,
+                    resource_id: Some(id.to_string()),
+                    outcome: "success",
+                    metadata: json!({
+                        "entity_a_id": candidate.entity_a_id,
+                        "entity_b_id": candidate.entity_b_id,
+                        "method": candidate.method,
+                        "score": candidate.score,
+                        "reason": reason,
+                    }),
+                },
+            )
+            .await;
+            Ok(Json(candidate))
+        }
+        Err(err) => {
+            audit(
+                &state,
+                &principal,
+                &ip,
+                AuditEvent {
+                    action: AUDIT_RESOLUTION_CANDIDATE_REJECT,
+                    resource_type: RESOURCE_RESOLUTION_CANDIDATE,
+                    resource_id: Some(id.to_string()),
+                    outcome: "rejected",
+                    metadata: rejected_metadata(&err, json!({})),
+                },
+            )
+            .await;
+            Err(err)
+        }
+    }
+}
+
+async fn reject_inner(
+    state: &AppState,
+    id: Uuid,
+    body: &RejectResolutionCandidateBody,
+) -> Result<(ResolutionCandidate, Option<String>), ApiError> {
+    let reason = validate_optional_text("reason", body.reason.clone(), REVIEW_REASON_MAX)?;
+    load_reviewable(state, id, ReviewDecision::Reject).await?;
+    let store = store(state)?;
+    let changed = store
+        .update_resolution_candidate_status_if(
+            id,
+            ResolutionStatus::Pending,
+            ResolutionStatus::Rejected,
+            chrono::Utc::now(),
+        )
+        .await
+        .map_err(storage_error)?;
+    if !changed {
+        // 讀完到更新之間被別人處理掉了：再讀一次給出正確的 404／409。
+        load_reviewable(state, id, ReviewDecision::Reject).await?;
+        return Err(ApiError::conflict(format!(
+            "resolution candidate `{id}` 剛被其他人處理，請重新讀取"
+        )));
+    }
+    let candidate = store
+        .get_resolution_candidate(id)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| ApiError::internal("駁回成功但讀不到該 resolution candidate"))?;
+    Ok((candidate, reason))
 }

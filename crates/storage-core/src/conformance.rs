@@ -2917,6 +2917,202 @@ async fn assert_dedup_queries<S: RelationalStore>(
     Ok(())
 }
 
+/// ADR-018 M-a：`upsert_resolution_candidate` 依 `(a,b,method)` 的語意，
+/// 以及 `update_resolution_candidate_status_if`／`update_pending_resolution_candidates_for_pair`。
+///
+/// 驗的是**做錯了不會報錯**的地方：換回 `ON CONFLICT (id)` 會在第二次寫入撞 UNIQUE；
+/// 少了 `WHERE status = pending` 會讓重跑把人審過的 rejected 的分數改掉；
+/// 把 id 換成新值會讓外部參照（Review 畫面、ai_runs）失效。
+async fn assert_resolution_candidate_upsert<S: RelationalStore>(
+    store: &S,
+    template: &Entity,
+    run: Uuid,
+) -> Result<(), StorageError> {
+    let fail = |message: String| StorageError::Unknown {
+        backend: "conformance",
+        message,
+    };
+    // 專屬的一對 Entity：pair 結案的筆數斷言不能被其他段落寫進同一對的候選干擾。
+    let mut pair = Vec::new();
+    for side in ["x", "y"] {
+        let name = format!("conformance-upsert-{side}-{run}");
+        let e = Entity {
+            id: Uuid::now_v7(),
+            name: name.clone(),
+            normalized_name: name,
+            ..template.clone()
+        };
+        store.put_entity(&e).await?;
+        pair.push(e);
+    }
+    let (first, second) = (&pair[0], &pair[1]);
+    // 用一個專屬 method 名，避免與上面那段 fixture 的 (a,b,method) 撞在一起。
+    let method = format!("conformance-upsert-{run}");
+    let (a, b) = ResolutionCandidate::ordered_pair(first.id, second.id);
+    let original = ResolutionCandidate {
+        id: Uuid::now_v7(),
+        entity_a_id: a,
+        entity_b_id: b,
+        score: 0.30,
+        method: method.clone(),
+        evidence: json!({"round": 1}),
+        status: ResolutionStatus::Pending,
+        created_at: fixture_ts(),
+        reviewed_at: None,
+    };
+    let stored = store.upsert_resolution_candidate(&original).await?;
+    if stored != original {
+        return Err(fail(format!(
+            "首次 upsert 應原樣寫入並回傳，實際 {stored:?}"
+        )));
+    }
+
+    // 同一對同一 method、新 id 再寫 → 一列、score／evidence 更新、id 不變。
+    let rerun = ResolutionCandidate {
+        id: Uuid::now_v7(),
+        score: 0.65,
+        evidence: json!({"round": 2}),
+        created_at: fixture_ts() + chrono::Duration::seconds(60),
+        ..original.clone()
+    };
+    let stored = store.upsert_resolution_candidate(&rerun).await?;
+    if stored.id != original.id
+        || stored.score != 0.65
+        || stored.evidence != json!({"round": 2})
+        || stored.status != ResolutionStatus::Pending
+        || stored.created_at != original.created_at
+    {
+        return Err(fail(format!(
+            "重跑 upsert 應沿用第一次的 id／created_at、刷新 score／evidence，實際 {stored:?}。\
+             若這裡報 Conflict，代表 adapter 還是 ON CONFLICT (id)"
+        )));
+    }
+    if store.get_resolution_candidate(rerun.id).await?.is_some() {
+        return Err(fail("重跑 upsert 不該用新 id 長出第二列".into()));
+    }
+    let same_pair: Vec<_> = store
+        .list_resolution_candidates_by_entity(a, None, None, 100)
+        .await?
+        .into_iter()
+        .filter(|c| c.method == method)
+        .collect();
+    if same_pair.len() != 1 {
+        return Err(fail(format!(
+            "同一對同一 method 應只有一列，實際 {}",
+            same_pair.len()
+        )));
+    }
+
+    // 反向傳入仍由 CHECK 擋下（不自動排序）。
+    let reversed = ResolutionCandidate {
+        id: Uuid::now_v7(),
+        entity_a_id: b,
+        entity_b_id: a,
+        ..original.clone()
+    };
+    match store.upsert_resolution_candidate(&reversed).await {
+        Err(StorageError::ConstraintViolation { .. }) => {}
+        other => {
+            return Err(fail(format!(
+                "upsert 反向的候選對應回 ConstraintViolation，實際 {other:?}"
+            )));
+        }
+    }
+
+    // 不同 method → 兩列。
+    let other_method = ResolutionCandidate {
+        id: Uuid::now_v7(),
+        method: format!("{method}-other"),
+        ..original.clone()
+    };
+    let stored_other = store.upsert_resolution_candidate(&other_method).await?;
+    if stored_other.id != other_method.id {
+        return Err(fail("不同 method 應是另一列".into()));
+    }
+
+    // CAS：expected 不符 → false 且不動；符合 → true。
+    let reviewed_at = fixture_ts() + chrono::Duration::seconds(90);
+    if store
+        .update_resolution_candidate_status_if(
+            original.id,
+            ResolutionStatus::Confirmed,
+            ResolutionStatus::Rejected,
+            reviewed_at,
+        )
+        .await?
+    {
+        return Err(fail(
+            "update_resolution_candidate_status_if 在 status 不符時應回 false".into(),
+        ));
+    }
+    if !store
+        .update_resolution_candidate_status_if(
+            original.id,
+            ResolutionStatus::Pending,
+            ResolutionStatus::Rejected,
+            reviewed_at,
+        )
+        .await?
+    {
+        return Err(fail(
+            "update_resolution_candidate_status_if 在 status 相符時應回 true".into(),
+        ));
+    }
+
+    // 已 Rejected 的再 upsert → 完全不變，回傳既有列。
+    let after_reject = ResolutionCandidate {
+        id: Uuid::now_v7(),
+        score: 0.99,
+        evidence: json!({"round": 3}),
+        ..original.clone()
+    };
+    let stored = store.upsert_resolution_candidate(&after_reject).await?;
+    if stored.id != original.id
+        || stored.status != ResolutionStatus::Rejected
+        || stored.score != 0.65
+        || stored.evidence != json!({"round": 2})
+        || stored.reviewed_at != Some(reviewed_at)
+    {
+        return Err(fail(format!(
+            "已 Rejected 的候選重跑 upsert 必須完全不變（不能打回 Pending、不能改分數），\
+             實際 {stored:?}"
+        )));
+    }
+
+    // 依 pair 結案：只動 pending，傳入順序顛倒也要找得到。
+    let changed = store
+        .update_pending_resolution_candidates_for_pair(
+            b,
+            a,
+            ResolutionStatus::Confirmed,
+            reviewed_at,
+        )
+        .await?;
+    if changed != 1 {
+        return Err(fail(format!(
+            "update_pending_resolution_candidates_for_pair 應只改到 1 筆 pending（另一筆已 Rejected），\
+             實際 {changed}"
+        )));
+    }
+    let closed = store
+        .get_resolution_candidate(other_method.id)
+        .await?
+        .ok_or_else(|| fail("pair 結案後讀不到候選".into()))?;
+    let still_rejected = store
+        .get_resolution_candidate(original.id)
+        .await?
+        .ok_or_else(|| fail("pair 結案後讀不到候選".into()))?;
+    if closed.status != ResolutionStatus::Confirmed
+        || still_rejected.status != ResolutionStatus::Rejected
+    {
+        return Err(fail(format!(
+            "pair 結案應只把 pending 改成 Confirmed、Rejected 不動，實際 {:?}／{:?}",
+            closed.status, still_rejected.status
+        )));
+    }
+    Ok(())
+}
+
 /// V0.2 §3／§4／§5／§7：alias／identifier／resolution candidate／merge history。
 ///
 /// 這裡驗的重點不是「寫得進去讀得回來」，而是**做錯了不會報錯的地方**：
@@ -3270,7 +3466,7 @@ async fn assert_v0_2_resolution_queries<S: RelationalStore>(
 
     // cursor + status 過濾。
     let page = store
-        .list_resolution_candidates(None, Some(next_uuid(other_method.id)), 10)
+        .list_resolution_candidates(None, None, Some(next_uuid(other_method.id)), 10)
         .await?;
     assert_cursor_page(
         "list_resolution_candidates",
@@ -3280,6 +3476,7 @@ async fn assert_v0_2_resolution_queries<S: RelationalStore>(
     let pending = store
         .list_resolution_candidates(
             Some(ResolutionStatus::Pending),
+            None,
             Some(next_uuid(other_method.id)),
             10,
         )
@@ -3302,6 +3499,7 @@ async fn assert_v0_2_resolution_queries<S: RelationalStore>(
     if store
         .list_resolution_candidates(
             Some(ResolutionStatus::Rejected),
+            None,
             Some(next_uuid(other_method.id)),
             10,
         )
@@ -3316,13 +3514,42 @@ async fn assert_v0_2_resolution_queries<S: RelationalStore>(
                     .into(),
         });
     }
-    if store.list_resolution_candidates(None, None, 0).await?.len() != 1 {
+    if store
+        .list_resolution_candidates(None, None, None, 0)
+        .await?
+        .len()
+        != 1
+    {
         return Err(StorageError::Unknown {
             backend: "conformance",
             message: "list_resolution_candidates(limit=0) 應夾成 1 筆，limit 沒被夾住等於無界查詢"
                 .into(),
         });
     }
+
+    // method 過濾（全域待審佇列 GET /resolution-candidates?method=）：只回該 method。
+    let by_method = store
+        .list_resolution_candidates(
+            None,
+            Some("normalized_name"),
+            Some(next_uuid(other_method.id)),
+            10,
+        )
+        .await?;
+    if !by_method.iter().any(|c| c.id == other_method.id)
+        || by_method.iter().any(|c| c.method != "normalized_name")
+    {
+        return Err(StorageError::Unknown {
+            backend: "conformance",
+            message: format!(
+                "list_resolution_candidates(method=normalized_name) 應只回該 method 且含剛寫入那筆，\
+                 實際 {:?}",
+                by_method.iter().map(|c| &c.method).collect::<Vec<_>>()
+            ),
+        });
+    }
+
+    assert_resolution_candidate_upsert(store, entity, run).await?;
 
     // 依 entity 反查：entity_a 或 entity_b 命中都算，不相關的那筆不能出現，
     // status 過濾要在 SQL 裡生效。

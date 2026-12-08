@@ -154,6 +154,11 @@ backpressure_sleep_ms = 200
 # 「軟體」也查「软件」、「软件」也查「軟體」。代價是詞義較寬的詞會多對到東西
 # （查「檔案」也命中「文件」）。設 false 立即回到只做字形轉換，不用重建。
 query_lexical_variants = true
+# 整批 bulk 暫時性失敗（OpenSearch 連不上、bulk_max_retries 用完仍 429/503）時，
+# 原地重試同一批的指數退避：初始值起每次加倍、封頂上限，不放棄、不 commit。
+# 0 會被拒絕（變成忙迴圈）。見 docs/KNOWN_GAPS.md §32。
+backoff_initial_ms = 1000
+backoff_max_ms = 30000
 
 [graph_worker]
 # 18080–18085 已分別是 api／collector／normalizer／deduplicator／
@@ -164,6 +169,10 @@ consumer_group = "osint-graph-worker"
 projection = "osint-graph"
 # rebuild 掃 canonical store 時每頁筆數。硬上限，沒有「不限」。
 page_size = 100
+# 暫時性錯誤（Neo4j／PostgreSQL 連不上、逾時）原地重試同一則的指數退避。
+# 不放棄、不讀下一則、不 commit；0 會被拒絕。見 docs/KNOWN_GAPS.md §32。
+backoff_initial_ms = 1000
+backoff_max_ms = 30000
 
 [embedding_worker]
 # 18080–18086 已分別是 api／collector／normalizer／deduplicator／
@@ -175,6 +184,11 @@ consumer_group = "osint-embedding-worker"
 entities_index = "osint-entities"
 # rebuild 掃 canonical store 時每頁筆數。硬上限，沒有「不限」。
 page_size = 100
+# 暫時性錯誤（PostgreSQL／OpenSearch／ml-commons 連不上、逾時、heap 斷路器）
+# 原地重試同一則的指數退避。不放棄、不讀下一則、不 commit；0 會被拒絕。
+# 見 docs/KNOWN_GAPS.md §32。
+backoff_initial_ms = 1000
+backoff_max_ms = 30000
 
 [stix_worker]
 # 18080–18087 已分別是 api／collector／normalizer／deduplicator／
@@ -215,7 +229,8 @@ inference_timeout_secs = 60
 index = "osint-chunks"
 # 推論服務內部逐筆跑（動態 int8 量化下批次會讓向量不可重現），這裡的批次只省 HTTP 來回。
 batch_size = 8
-# 推論 503／連線失敗：指數退避 1 s → 30 s，不放棄。
+# 暫時性錯誤（推論 503／連線失敗、PostgreSQL／OpenSearch 連不上）：原地指數退避 1 s → 30 s，
+# 不放棄、不 commit。0 會被拒絕。見 docs/KNOWN_GAPS.md §32。
 backoff_initial_ms = 1000
 backoff_max_ms = 30000
 # 單批「每 token 耗時」> 移動基準 × slow_factor 就暫停 slow_pause_ms，讓出 CPU（owner 裁決 2026-11-05）。
@@ -310,6 +325,16 @@ auto_confirm_score = 0.95
 llm_review_score = 0.70
 max_auto_merges_per_resolve = 3
 survivor_strategy = "source"
+# 可參與自動核准的 method 白名單（ADR-018 Q7）。白名單外的候選不參與取最高分、
+# 不能觸發自動 merge。預設 = SPEC §6 的十種既有方法。
+# ADR-018 的 reference_list／external_decision／local_llm_review 預設不在內；
+# 加進來會讓名單／外部 decision／本機 LLM 的結果可以觸發自動 merge，
+# 與 CLAUDE.md §5 衝突，啟動時記 warn。拼錯（不在 RESOLUTION_METHODS）→
+# 強制停用自動核准並記 error。
+eligible_methods = [
+  "exact_identifier", "normalized_name", "alias", "domain", "url",
+  "account_handle", "email", "external_id", "semantic_similarity", "graph_context",
+]
 
 [auto_approval.llm]
 enabled = false

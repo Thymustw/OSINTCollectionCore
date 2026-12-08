@@ -45,7 +45,7 @@ impl<S: RelationalStore, G: GraphStore> GraphContextResolver<S, G> {
 
         let mut written = Vec::new();
         for candidate in candidates {
-            if let Some(kept) = persist_candidate(&self.store, candidate).await? {
+            if let Some(kept) = persist_candidate(&self.store, candidate).await?.inserted() {
                 written.push(kept);
             }
         }

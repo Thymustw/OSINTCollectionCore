@@ -17,9 +17,11 @@
 use std::time::Duration;
 
 use core_config::AppConfig;
-use core_events::{EventConsumer, EventTopic};
+use core_events::{
+    EventConsumer, EventTopic, RetryBackoff, RetryOutcome, RetryReport, event_subject,
+    failed_event_for, retry_in_place,
+};
 use core_jobs::JobService;
-use core_model::FailedEvent;
 use core_observability::{MetricsRegistry, init_tracing};
 use graph_worker::service::{GraphWorker, RebuildOptions};
 use graph_worker::{JobDispatchOutcome, ProcessOutcome, serve_health};
@@ -34,6 +36,12 @@ const IDLE_POLL: Duration = Duration::from_secs(30);
 const LAG_PROBE_EVERY: u64 = 10;
 /// 量 lag 的逾時。量不到就當作沒有 lag，不要讓它擋住投影。
 const LAG_TIMEOUT: Duration = Duration::from_secs(2);
+/// 原地重試次數 counter（KNOWN_GAPS §32）。
+const METRIC_RETRIES: &str = "osint_graph_worker_retries_total";
+/// 目前連續重試次數 gauge（0 ＝ 沒有在重試）。
+const METRIC_RETRYING: &str = "osint_graph_worker_retrying";
+/// 永久性錯誤（寫 failed_events 後提交）的 counter。
+const METRIC_ERRORS: &str = "osint_graph_worker_errors_total";
 
 #[tokio::main]
 async fn main() {
@@ -106,6 +114,11 @@ async fn run() -> Result<(), String> {
         ParsedArgs::Run(args) => args,
     };
     let cfg = AppConfig::load().map_err(|err| err.to_string())?;
+    let backoff = RetryBackoff::from_millis(
+        cfg.graph_worker.backoff_initial_ms,
+        cfg.graph_worker.backoff_max_ms,
+    )
+    .map_err(|err| format!("[graph_worker] 退避設定不合法：{err}"))?;
 
     let dsn = cfg
         .storage
@@ -216,6 +229,7 @@ async fn run() -> Result<(), String> {
         &metrics,
         cfg.graph_worker.page_size.max(1),
         &cfg.graph_worker.consumer_group,
+        backoff,
     )
     .await;
     Ok(())
@@ -245,20 +259,23 @@ async fn connect_graph(cfg: &AppConfig) -> Result<Neo4jStore, String> {
 ///
 /// # offset 提交規則因事件而異
 ///
-/// `relationship.changed`：真的失敗（Neo4j 連不上、非預期 `StorageError`）
-/// **不 commit**，讓 broker 重送。先提交再寫的話，寫入失敗或行程被殺時那則邊
-/// 會永遠不進圖，而且沒有任何跡象。`SkippedNonEntity`／`SkippedRace` 是預期
-/// 行為，重送結果一樣，所以提交。
+/// `relationship.changed`／`cooccurrence.changed`（KNOWN_GAPS §32，owner 裁決 2026-12-08）：
 ///
-/// `cooccurrence.changed`：同 `relationship.changed`——Neo4j／PostgreSQL 失敗不 commit、
-/// 整則重送（每對都是冪等 upsert／delete）。payload 不合格（a ≥ b、超過 500 對、
-/// part／parts 不合理）是毒訊息：寫 failed_events（ADR-008）後 commit，不重試。
+/// * 成功（含 `SkippedNonEntity`／`SkippedRace` 這類預期結果）→ commit。
+/// * **暫時性**錯誤（Neo4j／PostgreSQL 連不上、逾時、連線池逾時、不確定的錯誤）→
+///   [`retry_in_place`] 指數退避後**原地重試同一則**，不放棄、不讀下一則、不 commit。
+///   以前寫的「不 commit、讓 broker 重送」在同一行程內不成立：`next_envelope` 不會
+///   seek 回去，下一則成功的 `commit_last` 會把 offset 推過失敗那則（事件靜默遺失）。
+/// * **永久性**錯誤（payload 缺欄位、`change_kind` 不認得、共現 payload 不合格、資料違反約束）
+///   → 寫 failed_events（ADR-008）後 commit，不重試。
+/// * 退避中收到 SIGTERM／SIGINT → **不 commit**，結束；offset 停在這則之前，下次啟動重送。
+///
+/// 分類見 [`graph_worker::GraphWorkerError::classify`]。
 ///
 /// `job.dispatched`：**執行完（不管成敗）就 commit**。這裡的「失敗」是 job
 /// 本身跑失敗，不是消費事件失敗；重送只會讓同一個 job_id 再跑一次
-/// `Running → Completed/Failed`，`can_transition` 會擋下不合法的轉移並回錯，
-/// 這則事件變成處理失敗、offset 又不 commit……迴圈。already-failed 的 job
-/// 重送也跑不起來。
+/// `Running → Completed/Failed`，`can_transition` 會擋下不合法的轉移——
+/// already-failed 的 job 重送也跑不起來，重試沒有意義。
 async fn consume_loop(
     service: &GraphWorker<PostgresCanonicalStore, Neo4jStore>,
     jobs: &JobService<PostgresCanonicalStore>,
@@ -266,6 +283,7 @@ async fn consume_loop(
     metrics: &MetricsRegistry,
     page_size: u32,
     consumer_group: &str,
+    backoff: RetryBackoff,
 ) {
     let mut processed = 0_u64;
     // 只註冊一次：處理事件期間到的 SIGTERM 也不會漏（見 core_observability::shutdown_watch）。
@@ -273,33 +291,45 @@ async fn consume_loop(
     loop {
         tokio::select! {
             _ = stop.changed() => {
-                // 不在這裡 commit：上一則成功時已經 commit 過；上一則失敗時
-                // 必須留給 broker 重送。關機時再 commit 一次會把失敗那則吃掉。
+                // 不在這裡 commit：每一則在處理完（成功或永久性失敗）時已經 commit 過；
+                // 還在重試中被打斷的那一則由 handle_* 回 Flow::Stop 處理。
                 tracing::info!("收到停止訊號（SIGTERM／SIGINT），graph-worker 結束");
                 break;
             }
             result = consumer.next_envelope(IDLE_POLL) => {
                 match result {
                     Ok(envelope) => {
-                        match envelope.event_type.as_str() {
+                        let ctx = EventCtx {
+                            service,
+                            consumer,
+                            metrics,
+                            consumer_group,
+                            backoff,
+                            stop: &stop,
+                        };
+                        let flow = match envelope.event_type.as_str() {
                             "relationship.changed" => {
-                                handle_relationship_changed(service, consumer, metrics, &envelope).await;
+                                handle_relationship_changed(&ctx, &envelope).await
                             }
                             "cooccurrence.changed" => {
-                                handle_cooccurrence_changed(service, consumer, metrics, consumer_group, &envelope).await;
+                                handle_cooccurrence_changed(&ctx, &envelope).await
                             }
                             "job.dispatched" => {
                                 handle_job_dispatched(service, jobs, consumer, page_size, &envelope, &stop).await;
+                                Flow::Continue
                             }
                             other => {
                                 tracing::warn!(
                                     event_type = other,
                                     "graph-worker 訂了不認識的 topic，跳過但仍 commit"
                                 );
-                                if let Err(err) = consumer.commit_last() {
-                                    tracing::warn!(error = %err, "commit offset 失敗");
-                                }
+                                commit(consumer);
+                                Flow::Continue
                             }
+                        };
+                        if flow == Flow::Stop {
+                            tracing::info!("重試中收到停止訊號，這則未提交，graph-worker 結束（下次啟動重送）");
+                            break;
                         }
                         processed += 1;
                         if processed.is_multiple_of(LAG_PROBE_EVERY) {
@@ -319,112 +349,150 @@ async fn consume_loop(
     }
 }
 
-async fn handle_relationship_changed(
-    service: &GraphWorker<PostgresCanonicalStore, Neo4jStore>,
-    consumer: &EventConsumer,
-    metrics: &MetricsRegistry,
-    envelope: &core_events::EventEnvelope,
-) {
-    match service.process_change(&envelope.payload).await {
-        Ok(outcome) => {
-            if let ProcessOutcome::Applied {
-                relationship_id,
-                last_seen,
-            } = &outcome
-            {
-                service
-                    .record_checkpoint(Some(*last_seen), Some(*relationship_id))
-                    .await;
+/// 處理完一則之後迴圈要不要繼續。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    /// 重試中收到停止訊號：這則**沒有** commit，迴圈要結束。
+    Stop,
+}
+
+/// 兩種投影事件共用的處理上下文。
+struct EventCtx<'a> {
+    service: &'a GraphWorker<PostgresCanonicalStore, Neo4jStore>,
+    consumer: &'a EventConsumer,
+    metrics: &'a MetricsRegistry,
+    consumer_group: &'a str,
+    backoff: RetryBackoff,
+    stop: &'a tokio::sync::watch::Receiver<bool>,
+}
+
+impl EventCtx<'_> {
+    /// 把 [`retry_in_place`] 的結果轉成提交動作：成功／永久性 → commit；停止 → 不 commit。
+    async fn finish<T>(
+        &self,
+        envelope: &core_events::EventEnvelope,
+        outcome: RetryOutcome<T, graph_worker::GraphWorkerError>,
+        on_done: impl FnOnce(T),
+    ) -> Flow {
+        match outcome {
+            RetryOutcome::Done { value, .. } => {
+                on_done(value);
+                commit(self.consumer);
+                Flow::Continue
             }
-            log_outcome(&envelope.id.to_string(), &outcome);
-            if let Err(err) = consumer.commit_last() {
-                tracing::warn!(error = %err, "commit offset 失敗");
+            RetryOutcome::Permanent { error, attempts } => {
+                self.metrics.inc(METRIC_ERRORS, 1);
+                tracing::error!(
+                    error = %error,
+                    event_id = %envelope.id,
+                    event_type = %envelope.event_type,
+                    "永久性錯誤（重送一樣壞），記 failed_events 後提交 offset"
+                );
+                record_failed_event(self, envelope, &error, attempts).await;
+                commit(self.consumer);
+                Flow::Continue
             }
-        }
-        Err(err) => {
-            metrics.inc("osint_graph_worker_errors_total", 1);
-            tracing::error!(
-                error = %err,
-                event_id = %envelope.id,
-                "處理 relationship.changed 失敗，不提交 offset，這則事件會被重送"
-            );
+            RetryOutcome::Stopped { .. } => Flow::Stop,
         }
     }
+
+    fn report<'s>(&'s self, subject: &'s str) -> RetryReport<'s> {
+        RetryReport {
+            metrics: self.metrics,
+            retries_metric: METRIC_RETRIES,
+            retrying_metric: METRIC_RETRYING,
+            subject,
+        }
+    }
+}
+
+async fn handle_relationship_changed(
+    ctx: &EventCtx<'_>,
+    envelope: &core_events::EventEnvelope,
+) -> Flow {
+    let subject = event_subject(ctx.consumer, envelope);
+    let outcome = retry_in_place(
+        ctx.stop,
+        ctx.backoff,
+        &ctx.report(&subject),
+        || ctx.service.process_change(&envelope.payload),
+        graph_worker::GraphWorkerError::classify,
+    )
+    .await;
+    let applied = match &outcome {
+        RetryOutcome::Done {
+            value:
+                ProcessOutcome::Applied {
+                    relationship_id,
+                    last_seen,
+                },
+            ..
+        } => Some((*relationship_id, *last_seen)),
+        _ => None,
+    };
+    // checkpoint 失敗只 warn（見 record_checkpoint），放在 commit 之前。
+    if let Some((relationship_id, last_seen)) = applied {
+        ctx.service
+            .record_checkpoint(Some(last_seen), Some(relationship_id))
+            .await;
+    }
+    ctx.finish(envelope, outcome, |outcome| {
+        log_outcome(&envelope.id.to_string(), &outcome);
+    })
+    .await
 }
 
 async fn handle_cooccurrence_changed(
-    service: &GraphWorker<PostgresCanonicalStore, Neo4jStore>,
-    consumer: &EventConsumer,
-    metrics: &MetricsRegistry,
-    consumer_group: &str,
+    ctx: &EventCtx<'_>,
     envelope: &core_events::EventEnvelope,
-) {
-    match service
-        .process_cooccurrence_changed(&envelope.payload)
-        .await
-    {
-        Ok(report) => {
-            tracing::info!(
-                event_id = %envelope.id,
-                applied = report.applied,
-                deleted = report.deleted,
-                skipped_merged = report.skipped_merged,
-                skipped_missing = report.skipped_missing,
-                "cooccurrence.changed 已投影"
-            );
-            if let Err(err) = consumer.commit_last() {
-                tracing::warn!(error = %err, "commit offset 失敗");
-            }
-        }
-        Err(err) if err.is_poison() => {
-            tracing::error!(
-                error = %err,
-                event_id = %envelope.id,
-                "cooccurrence.changed payload 不合格，記 failed_events 後提交 offset（重送一樣壞）"
-            );
-            record_failed_event(service, consumer, consumer_group, envelope, &err).await;
-            if let Err(err) = consumer.commit_last() {
-                tracing::warn!(error = %err, "commit offset 失敗");
-            }
-        }
-        Err(err) => {
-            metrics.inc("osint_graph_worker_errors_total", 1);
-            tracing::error!(
-                error = %err,
-                event_id = %envelope.id,
-                "處理 cooccurrence.changed 失敗，不提交 offset，這則事件會被重送"
-            );
-        }
+) -> Flow {
+    let subject = event_subject(ctx.consumer, envelope);
+    let outcome = retry_in_place(
+        ctx.stop,
+        ctx.backoff,
+        &ctx.report(&subject),
+        || ctx.service.process_cooccurrence_changed(&envelope.payload),
+        graph_worker::GraphWorkerError::classify,
+    )
+    .await;
+    ctx.finish(envelope, outcome, |report| {
+        tracing::info!(
+            event_id = %envelope.id,
+            applied = report.applied,
+            deleted = report.deleted,
+            skipped_merged = report.skipped_merged,
+            skipped_missing = report.skipped_missing,
+            "cooccurrence.changed 已投影"
+        );
+    })
+    .await
+}
+
+fn commit(consumer: &EventConsumer) {
+    if let Err(err) = consumer.commit_last() {
+        tracing::warn!(error = %err, "commit offset 失敗");
     }
 }
 
-/// 毒訊息寫進 failed_events（ADR-008）。寫入失敗只 warn——不能因此卡住 partition。
+/// 永久性錯誤寫進 failed_events（ADR-008）。寫入失敗只 warn——不能因此卡住 partition。
 async fn record_failed_event(
-    service: &GraphWorker<PostgresCanonicalStore, Neo4jStore>,
-    consumer: &EventConsumer,
-    consumer_group: &str,
+    ctx: &EventCtx<'_>,
     envelope: &core_events::EventEnvelope,
     err: &graph_worker::GraphWorkerError,
+    attempts: u32,
 ) {
-    let Some((topic, partition, offset)) = consumer.last_coordinates() else {
+    let Some(failed) = failed_event_for(
+        ctx.consumer,
+        ctx.consumer_group,
+        envelope,
+        err.to_string(),
+        attempts,
+    ) else {
         tracing::warn!(event_id = %envelope.id, "取不到 offset 座標，這則毒訊息不會寫進 failed_events");
         return;
     };
-    let now = chrono::Utc::now();
-    let failed = FailedEvent {
-        id: uuid::Uuid::now_v7(),
-        topic,
-        partition,
-        offset,
-        consumer_group: consumer_group.to_string(),
-        failure_reason: err.to_string(),
-        attempt_count: 1,
-        envelope: serde_json::to_value(envelope).unwrap_or(serde_json::json!({})),
-        first_seen: now,
-        last_seen: now,
-        replayed_at: None,
-    };
-    if let Err(store_err) = service.store().put_failed_event(&failed).await {
+    if let Err(store_err) = ctx.service.store().put_failed_event(&failed).await {
         tracing::warn!(error = %store_err, "寫入 failed_events 失敗，事件仍會照常提交 offset");
     }
 }
@@ -442,9 +510,7 @@ async fn handle_job_dispatched(
         .await;
     log_job_outcome(&envelope.id.to_string(), &outcome);
     // 執行完（不管成敗）就 commit。理由見 consume_loop 的文件註解。
-    if let Err(err) = consumer.commit_last() {
-        tracing::warn!(error = %err, "commit offset 失敗");
-    }
+    commit(consumer);
 }
 
 fn log_job_outcome(event_id: &str, outcome: &JobDispatchOutcome) {

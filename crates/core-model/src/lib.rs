@@ -59,7 +59,11 @@ pub use network_rule::NetworkRule;
 pub use provenance::Provenance;
 pub use raw_evidence::RawEvidence;
 pub use relationship::{Relationship, RelationshipEvidence};
-pub use resolution::{RESOLUTION_METHODS, ResolutionCandidate};
+pub use resolution::{
+    METHOD_EXTERNAL_DECISION, METHOD_LOCAL_LLM_REVIEW, METHOD_REFERENCE_LIST,
+    MULTI_STAGE_RESOLUTION_METHODS, RESOLUTION_METHODS, ResolutionCandidate, ReviewDecision,
+    review_transition,
+};
 pub use seed::Seed;
 pub use source::Source;
 
@@ -492,8 +496,40 @@ mod tests {
         let before = sorted.len();
         sorted.dedup();
         assert_eq!(sorted.len(), before, "RESOLUTION_METHODS 有重複名稱");
-        // SPEC §6 要求「至少」這十種。少一個就代表清單被改壞了。
-        assert_eq!(RESOLUTION_METHODS.len(), 10);
+        // SPEC §6 要求「至少」這十種，加上 ADR-018 三種。少一個就代表清單被改壞了。
+        assert_eq!(RESOLUTION_METHODS.len(), 13);
+        // 前十個的索引被 resolver 模組引用，ADR-018 的只能往後加。
+        assert_eq!(RESOLUTION_METHODS[0], "exact_identifier");
+        assert_eq!(RESOLUTION_METHODS[9], "graph_context");
+        for m in MULTI_STAGE_RESOLUTION_METHODS {
+            assert!(RESOLUTION_METHODS.contains(&m), "{m} 應在參考清單內");
+        }
+    }
+
+    #[test]
+    fn review_transition_only_from_pending() {
+        use crate::resolution::{ReviewDecision, review_transition};
+        assert_eq!(
+            review_transition(ResolutionStatus::Pending, ReviewDecision::Approve),
+            Ok(ResolutionStatus::Confirmed)
+        );
+        assert_eq!(
+            review_transition(ResolutionStatus::Pending, ReviewDecision::Reject),
+            Ok(ResolutionStatus::Rejected)
+        );
+        for done in [
+            ResolutionStatus::Confirmed,
+            ResolutionStatus::Rejected,
+            ResolutionStatus::AutoConfirmed,
+        ] {
+            for decision in [ReviewDecision::Approve, ReviewDecision::Reject] {
+                assert_eq!(
+                    review_transition(done, decision),
+                    Err(done),
+                    "{done:?} 不能再被 {decision:?}"
+                );
+            }
+        }
     }
 
     #[test]

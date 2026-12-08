@@ -103,9 +103,10 @@ impl<S: RelationalStore, E: EmbeddingProvider> ResolverService<S, E> {
     /// → `account_handle`。`graph_context` 已抽到 [`crate::GraphContextResolver`]，
     /// 不在這條呼叫鏈上——Neo4j 有獨立的後端可用性，不能拖累另外幾個方法。
     ///
-    /// 某一筆候選已經存在（`StorageError::Conflict`）視為已處理，記一行 log
-    /// 後繼續，不讓整次 resolve 失敗。底層 storage 錯誤用 `?` 往上傳播，
-    /// 只有 persist 那一層吞 Conflict。
+    /// 寫入走 [`crate::persist::persist_candidate`]（依 `(a,b,method)` upsert，
+    /// ADR-018 M-a）：已存在且仍 pending 的候選會刷新 score／evidence、沿用原 id；
+    /// 已被處理的不動。兩者都**不**出現在回傳值裡（回傳值仍是「這次新寫入」）。
+    /// storage 錯誤（含 Conflict）一律用 `?` 往上傳播。
     pub async fn resolve_entity(
         &self,
         entity_id: EntityId,
@@ -132,7 +133,7 @@ impl<S: RelationalStore, E: EmbeddingProvider> ResolverService<S, E> {
 
         let mut written = Vec::new();
         for candidate in candidates {
-            if let Some(kept) = persist_candidate(&self.store, candidate).await? {
+            if let Some(kept) = persist_candidate(&self.store, candidate).await?.inserted() {
                 written.push(kept);
             }
         }
@@ -165,7 +166,7 @@ impl<S: RelationalStore, E: EmbeddingProvider> ResolverService<S, E> {
 
         let mut written = Vec::new();
         for candidate in candidates {
-            if let Some(kept) = persist_candidate(&self.store, candidate).await? {
+            if let Some(kept) = persist_candidate(&self.store, candidate).await?.inserted() {
                 written.push(kept);
             }
         }
@@ -424,6 +425,44 @@ mod tests {
             }
             inner.candidates.insert(key, candidate.clone());
             Ok(())
+        }
+
+        /// 語意比照 PG／SQLite adapter：pending 只刷新 score／evidence，
+        /// 已處理的不動；`force_conflict` 讓下一次呼叫回 Conflict（測傳播）。
+        async fn upsert_resolution_candidate(
+            &self,
+            candidate: &ResolutionCandidate,
+        ) -> Result<ResolutionCandidate, StorageError> {
+            if candidate.entity_a_id >= candidate.entity_b_id {
+                return Err(StorageError::ConstraintViolation {
+                    message: "entity_a_id 必須小於 entity_b_id".into(),
+                });
+            }
+            let mut inner = self.inner.lock().expect("mutex");
+            if inner.force_conflict {
+                inner.force_conflict = false;
+                return Err(StorageError::Conflict {
+                    message: "測試注入：非預期的寫入衝突".into(),
+                });
+            }
+            let key = (
+                candidate.entity_a_id,
+                candidate.entity_b_id,
+                candidate.method.clone(),
+            );
+            let stored = match inner.candidates.get_mut(&key) {
+                Some(existing) if existing.status == ResolutionStatus::Pending => {
+                    existing.score = candidate.score;
+                    existing.evidence = candidate.evidence.clone();
+                    existing.clone()
+                }
+                Some(existing) => existing.clone(),
+                None => {
+                    inner.candidates.insert(key, candidate.clone());
+                    candidate.clone()
+                }
+            };
+            Ok(stored)
         }
 
         async fn put_source(&self, _: &Source) -> Result<(), StorageError> {
@@ -984,6 +1023,7 @@ mod tests {
         async fn list_resolution_candidates(
             &self,
             _: Option<ResolutionStatus>,
+            _: Option<&str>,
             _: Option<ResolutionCandidateId>,
             _: u32,
         ) -> Result<Vec<ResolutionCandidate>, StorageError> {
@@ -1005,6 +1045,24 @@ mod tests {
             _: chrono::DateTime<Utc>,
         ) -> Result<bool, StorageError> {
             Self::unsupported("update_resolution_candidate_status")
+        }
+        async fn update_resolution_candidate_status_if(
+            &self,
+            _: ResolutionCandidateId,
+            _: ResolutionStatus,
+            _: ResolutionStatus,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool, StorageError> {
+            Self::unsupported("update_resolution_candidate_status_if")
+        }
+        async fn update_pending_resolution_candidates_for_pair(
+            &self,
+            _: EntityId,
+            _: EntityId,
+            _: ResolutionStatus,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<u64, StorageError> {
+            Self::unsupported("update_pending_resolution_candidates_for_pair")
         }
         async fn put_seed(&self, _: &Seed) -> Result<(), StorageError> {
             Self::unsupported("put_seed")
@@ -1278,26 +1336,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_entity_conflict_does_not_abort() {
+    async fn resolve_entity_unexpected_conflict_propagates() {
+        // ADR-018 M-a：upsert 之後不該再有「同一對同一方法」的 Conflict；
+        // 真的撞到代表異常，不能像以前一樣吞掉。
         let store = MemoryStore::new();
         let person_id = Uuid::from_u128(0x1111);
         let org_id = Uuid::from_u128(0x2222);
-        let loc_id = Uuid::from_u128(0x3333);
-        let person = entity(person_id, EntityType::Person, "acme");
-        store.seed(person);
+        store.seed(entity(person_id, EntityType::Person, "acme"));
         store.seed(entity(org_id, EntityType::Organization, "acme"));
-        store.seed(entity(loc_id, EntityType::Location, "acme"));
-        // ALL_ENTITY_TYPES 裡 Organization 在 Location 前面，第一筆會 Conflict。
         store.force_next_put_conflict();
         let svc = svc(store);
-        let written = svc.resolve_entity(person_id).await.expect("resolve");
-        assert_eq!(
-            written.len(),
-            1,
-            "第一筆 Conflict 不該讓第二筆（Location）消失：{written:?}"
+        let err = svc.resolve_entity(person_id).await.expect_err("應傳播");
+        assert!(
+            matches!(err, ResolverError::Storage(StorageError::Conflict { .. })),
+            "實際：{err:?}"
         );
-        assert_eq!(written[0].entity_b_id, loc_id);
-        assert_eq!(written[0].method, "normalized_name");
+    }
+
+    #[tokio::test]
+    async fn resolve_entity_rerun_refreshes_pending_and_keeps_id() {
+        let store = MemoryStore::new();
+        let person_id = Uuid::from_u128(0x1111);
+        let org_id = Uuid::from_u128(0x2222);
+        store.seed(entity(person_id, EntityType::Person, "acme"));
+        store.seed(entity(org_id, EntityType::Organization, "acme"));
+        let svc = svc(store);
+        let first = svc.resolve_entity(person_id).await.expect("first");
+        assert_eq!(first.len(), 1);
+        // 模擬舊分數：直接改記憶體裡那一列的 score，重跑後應被刷新回 0.40。
+        {
+            let mut inner = svc.store.inner.lock().expect("mutex");
+            for c in inner.candidates.values_mut() {
+                c.score = 0.01;
+            }
+        }
+        let second = svc.resolve_entity(person_id).await.expect("second");
+        assert!(second.is_empty(), "重跑不是新寫入：{second:?}");
+        let inner = svc.store.inner.lock().expect("mutex");
+        assert_eq!(inner.candidates.len(), 1, "同一對同一方法只能一列");
+        let stored = inner.candidates.values().next().unwrap();
+        assert_eq!(stored.id, first[0].id, "id 必須保持第一次寫入的值");
+        assert_eq!(
+            stored.score, NORMALIZED_NAME_CROSS_TYPE_SCORE,
+            "pending 應刷新分數"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_entity_rerun_does_not_touch_reviewed() {
+        let store = MemoryStore::new();
+        let person_id = Uuid::from_u128(0x1111);
+        let org_id = Uuid::from_u128(0x2222);
+        store.seed(entity(person_id, EntityType::Person, "acme"));
+        store.seed(entity(org_id, EntityType::Organization, "acme"));
+        let svc = svc(store);
+        svc.resolve_entity(person_id).await.expect("first");
+        {
+            let mut inner = svc.store.inner.lock().expect("mutex");
+            for c in inner.candidates.values_mut() {
+                c.status = ResolutionStatus::Rejected;
+                c.score = 0.01;
+            }
+        }
+        svc.resolve_entity(person_id).await.expect("second");
+        let inner = svc.store.inner.lock().expect("mutex");
+        let stored = inner.candidates.values().next().unwrap();
+        assert_eq!(
+            stored.status,
+            ResolutionStatus::Rejected,
+            "不能被打回 Pending"
+        );
+        assert_eq!(stored.score, 0.01, "已處理的分數不能被改");
     }
 
     #[tokio::test]

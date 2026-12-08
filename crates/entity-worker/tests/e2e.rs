@@ -1498,7 +1498,7 @@ async fn identifier_conflict_writes_exact_identifier_candidate() {
 
     let candidates = stack
         .pg
-        .list_resolution_candidates(Some(ResolutionStatus::Pending), None, PAGE)
+        .list_resolution_candidates(Some(ResolutionStatus::Pending), None, None, PAGE)
         .await
         .expect("candidates");
     let hit: Vec<_> = candidates

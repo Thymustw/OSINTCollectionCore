@@ -637,6 +637,12 @@ curl -s http://127.0.0.1:18092/ready   # postgres、opensearch、inference 三�
 
 推論服務沒起來時 embedder 不會結束，而是退避重試（`osint_chunk_embed_retries_total` 上升）。
 設定在 `config/default.toml` 的 `[chunk_worker]`／`[chunk_embedder]`。
+
+**投影 worker 的原地重試退避**（KNOWN_GAPS §32，2026-12-08）：`[indexer]`、`[graph_worker]`、`[embedding_worker]`、
+`[chunk_embedder]` 都有 `backoff_initial_ms`（預設 1000）／`backoff_max_ms`（預設 30000）。暫時性錯誤（後端連不上、逾時）
+以這組間隔原地重試同一則、不放棄。本機開發要讓它快一點可以覆寫，例如
+`OSINT__GRAPH_WORKER__BACKOFF_INITIAL_MS=200`；設 0 或上限小於初始值，服務啟動即失敗（`ConfigError::InvalidRetryBackoff`）。
+卡住時怎麼看見 `docs/operations/OPERATIONS.md`「worker 卡在重試」。
 細節：`docs/developer/chunk-worker.md`、`docs/developer/chunk-embedder.md`、`services/inference/README.md`。
 
 ## Cooccurrence worker（ADR-016 D9 M3）

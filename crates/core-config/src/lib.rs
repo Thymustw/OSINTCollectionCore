@@ -515,10 +515,48 @@ pub struct IndexerSection {
     /// `POST /search`、hybrid 的 BM25 半邊與 `osint-cli search` 都讀這一項。
     #[serde(default = "default_true")]
     pub query_lexical_variants: bool,
+    /// 整批 bulk 暫時性失敗（OpenSearch 連不上、重試耗盡）時，原地重試**同一批**的
+    /// 退避初始值（毫秒）。必須 > 0。見 KNOWN_GAPS §32。
+    #[serde(default = "default_retry_backoff_initial_ms")]
+    pub backoff_initial_ms: u64,
+    /// 原地重試退避上限（毫秒）。必須 ≥ `backoff_initial_ms`。
+    #[serde(default = "default_retry_backoff_max_ms")]
+    pub backoff_max_ms: u64,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// 事件 consumer 原地重試（KNOWN_GAPS §32）的預設退避：1 s 起、×2、封頂 30 s。
+fn default_retry_backoff_initial_ms() -> u64 {
+    1_000
+}
+fn default_retry_backoff_max_ms() -> u64 {
+    30_000
+}
+
+/// 驗證 `backoff_initial_ms`／`backoff_max_ms`：0 拒絕、上限 ≥ 初始值。
+///
+/// 0 會讓原地重試變成無間隔的忙迴圈，後端掛掉時把它打得更死。
+fn validate_retry_backoff(section: &str, initial_ms: u64, max_ms: u64) -> Result<(), String> {
+    if initial_ms == 0 {
+        return Err(format!(
+            "[{section}].backoff_initial_ms 必須 > 0（目前是 0）。\
+             0 會讓暫時性錯誤的原地重試變成無間隔忙迴圈；預設 1000"
+        ));
+    }
+    if max_ms == 0 {
+        return Err(format!(
+            "[{section}].backoff_max_ms 必須 > 0（目前是 0）；預設 30000"
+        ));
+    }
+    if max_ms < initial_ms {
+        return Err(format!(
+            "[{section}].backoff_max_ms 必須 ≥ backoff_initial_ms（目前是 {max_ms} < {initial_ms}）"
+        ));
+    }
+    Ok(())
 }
 
 impl Default for IndexerSection {
@@ -534,7 +572,16 @@ impl Default for IndexerSection {
             lag_threshold: 5_000,
             backpressure_sleep_ms: 200,
             query_lexical_variants: true,
+            backoff_initial_ms: default_retry_backoff_initial_ms(),
+            backoff_max_ms: default_retry_backoff_max_ms(),
         }
+    }
+}
+
+impl IndexerSection {
+    /// 檢查原地重試的退避設定。
+    pub fn validate(&self) -> Result<(), String> {
+        validate_retry_backoff("indexer", self.backoff_initial_ms, self.backoff_max_ms)
     }
 }
 
@@ -551,6 +598,13 @@ pub struct GraphWorkerSection {
     pub projection: String,
     /// rebuild 時每頁掃描筆數。
     pub page_size: u32,
+    /// 暫時性錯誤（Neo4j／PostgreSQL 連不上、逾時）原地重試同一則的退避初始值（毫秒）。
+    /// 必須 > 0。見 KNOWN_GAPS §32。
+    #[serde(default = "default_retry_backoff_initial_ms")]
+    pub backoff_initial_ms: u64,
+    /// 原地重試退避上限（毫秒）。必須 ≥ `backoff_initial_ms`。
+    #[serde(default = "default_retry_backoff_max_ms")]
+    pub backoff_max_ms: u64,
 }
 
 impl Default for GraphWorkerSection {
@@ -562,7 +616,16 @@ impl Default for GraphWorkerSection {
             consumer_group: "osint-graph-worker".into(),
             projection: "osint-graph".into(),
             page_size: 100,
+            backoff_initial_ms: default_retry_backoff_initial_ms(),
+            backoff_max_ms: default_retry_backoff_max_ms(),
         }
+    }
+}
+
+impl GraphWorkerSection {
+    /// 檢查原地重試的退避設定。
+    pub fn validate(&self) -> Result<(), String> {
+        validate_retry_backoff("graph_worker", self.backoff_initial_ms, self.backoff_max_ms)
     }
 }
 
@@ -578,6 +641,13 @@ pub struct EmbeddingWorkerSection {
     pub entities_index: String,
     /// rebuild 時每頁掃描筆數。
     pub page_size: u32,
+    /// 暫時性錯誤（PostgreSQL／OpenSearch／ml-commons 連不上、逾時、斷路器）原地重試同一則的
+    /// 退避初始值（毫秒）。必須 > 0。見 KNOWN_GAPS §32。
+    #[serde(default = "default_retry_backoff_initial_ms")]
+    pub backoff_initial_ms: u64,
+    /// 原地重試退避上限（毫秒）。必須 ≥ `backoff_initial_ms`。
+    #[serde(default = "default_retry_backoff_max_ms")]
+    pub backoff_max_ms: u64,
 }
 
 impl Default for EmbeddingWorkerSection {
@@ -589,7 +659,20 @@ impl Default for EmbeddingWorkerSection {
             consumer_group: "osint-embedding-worker".into(),
             entities_index: "osint-entities".into(),
             page_size: 100,
+            backoff_initial_ms: default_retry_backoff_initial_ms(),
+            backoff_max_ms: default_retry_backoff_max_ms(),
         }
+    }
+}
+
+impl EmbeddingWorkerSection {
+    /// 檢查原地重試的退避設定。
+    pub fn validate(&self) -> Result<(), String> {
+        validate_retry_backoff(
+            "embedding_worker",
+            self.backoff_initial_ms,
+            self.backoff_max_ms,
+        )
     }
 }
 
@@ -735,6 +818,17 @@ impl Default for ChunkEmbedderSection {
             slow_pause_ms: 2000,
             rebuild_page_size: 100,
         }
+    }
+}
+
+impl ChunkEmbedderSection {
+    /// 檢查原地重試的退避設定（推論暫時性失敗與 PG／OpenSearch 暫時性失敗共用）。
+    pub fn validate(&self) -> Result<(), String> {
+        validate_retry_backoff(
+            "chunk_embedder",
+            self.backoff_initial_ms,
+            self.backoff_max_ms,
+        )
     }
 }
 
@@ -983,6 +1077,17 @@ pub struct AutoApprovalSection {
     /// （呼叫 `resolve_entity` 的目標 Entity 存活）。
     #[serde(default = "default_survivor_strategy")]
     pub survivor_strategy: String,
+    /// 可以參與自動核准的 resolution method 白名單（ADR-018 Q7）。
+    ///
+    /// 白名單外的候選**完全不影響**自動核准：不參與取最高分、不能觸發 merge。
+    /// 預設 = SPEC §6 的十種既有方法；ADR-018 的 `reference_list`／
+    /// `external_decision`／`local_llm_review` 預設**不在**內。
+    ///
+    /// 名稱檢查在組裝端（`resolver::vet_eligible_methods`）：未知名稱 → 強制停用
+    /// 自動核准並記 error；含 ADR-018 方法 → 記 warn（與 CLAUDE.md §5 衝突）。
+    /// 這個 crate 不依賴 `core-model`，所以不在 `load_from` 驗名稱。
+    #[serde(default = "default_eligible_methods")]
+    pub eligible_methods: Vec<String>,
     #[serde(default)]
     pub llm: AutoApprovalLlmSection,
 }
@@ -1047,6 +1152,31 @@ fn default_survivor_strategy() -> String {
     "source".to_string()
 }
 
+/// SPEC §6 的十種既有方法（與 `core_model::RESOLUTION_METHODS[..10]` 同序）。
+///
+/// 現況（2026-12-08）真正會產生候選的是 `exact_identifier`（entity-worker）、
+/// `normalized_name`／`alias`／`domain`／`account_handle`（resolve_entity）、
+/// `semantic_similarity`（embedder 仍是 mock，實際回空）、`graph_context`
+/// （獨立 endpoint，不進自動核准評估）。`url`／`email`／`external_id` 沒有產生者，
+/// 列進來只是維持 ADR-012 之前「所有既有方法都可參與」的行為不變。
+fn default_eligible_methods() -> Vec<String> {
+    [
+        "exact_identifier",
+        "normalized_name",
+        "alias",
+        "domain",
+        "url",
+        "account_handle",
+        "email",
+        "external_id",
+        "semantic_similarity",
+        "graph_context",
+    ]
+    .iter()
+    .map(|m| (*m).to_string())
+    .collect()
+}
+
 fn default_llm_base_url() -> String {
     "http://ai-inference:8000/v1".to_string()
 }
@@ -1094,6 +1224,7 @@ impl Default for AutoApprovalSection {
             llm_review_score: default_llm_review_score(),
             max_auto_merges_per_resolve: default_max_auto_merges_per_resolve(),
             survivor_strategy: default_survivor_strategy(),
+            eligible_methods: default_eligible_methods(),
             llm: AutoApprovalLlmSection::default(),
         }
     }
@@ -1581,6 +1712,9 @@ pub enum ConfigError {
     InvalidEventOutbox(String),
     #[error("{0}")]
     InvalidChunkSearch(String),
+    /// 事件 consumer 的原地重試退避設定不合法（KNOWN_GAPS §32）。
+    #[error("{0}")]
+    InvalidRetryBackoff(String),
 }
 
 impl AppConfig {
@@ -1639,6 +1773,13 @@ impl AppConfig {
             .search_chunks
             .validate()
             .map_err(ConfigError::InvalidChunkSearch)?;
+        parsed
+            .indexer
+            .validate()
+            .and_then(|()| parsed.graph_worker.validate())
+            .and_then(|()| parsed.embedding_worker.validate())
+            .and_then(|()| parsed.chunk_embedder.validate())
+            .map_err(ConfigError::InvalidRetryBackoff)?;
         Ok(parsed)
     }
 }
@@ -1689,6 +1830,8 @@ mod tests {
             // 2026-11-16 同一類漏清：semantic_enabled 的覆寫測試設了這個，沒清會滲進
             // load_default_toml（並行測試）而斷言失敗，再把 ENV_LOCK 毒化拖垮另外 11 個測試。
             std::env::remove_var("OSINT__DEDUPLICATOR__SEMANTIC_ENABLED");
+            // retry_backoff_zero_via_env_fails_load 設的；漏清會讓其他載入測試全部失敗。
+            std::env::remove_var("OSINT__GRAPH_WORKER__BACKOFF_INITIAL_MS");
         }
     }
 
@@ -1811,6 +1954,17 @@ mod tests {
         assert_eq!(cfg.auto_approval.llm_review_score, 0.70);
         assert_eq!(cfg.auto_approval.max_auto_merges_per_resolve, 3);
         assert_eq!(cfg.auto_approval.survivor_strategy, "source");
+        // ADR-018 Q7：default.toml 與程式預設一致，且不含三種多段方法。
+        assert_eq!(
+            cfg.auto_approval.eligible_methods,
+            default_eligible_methods()
+        );
+        for m in ["reference_list", "external_decision", "local_llm_review"] {
+            assert!(
+                !cfg.auto_approval.eligible_methods.iter().any(|e| e == m),
+                "{m} 預設不該在白名單"
+            );
+        }
         assert!(!cfg.auto_approval.llm.enabled);
         assert_eq!(
             cfg.auto_approval.llm.base_url,
@@ -2423,5 +2577,99 @@ mod tests {
             .pressure
             .validate()
             .expect("預設 pressure 必須自洽");
+    }
+    #[test]
+    fn retry_backoff_defaults_from_toml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_osint_overrides();
+        let cfg = AppConfig::load_from(Some(&workspace_default()), None).unwrap();
+        for (name, initial, max) in [
+            (
+                "indexer",
+                cfg.indexer.backoff_initial_ms,
+                cfg.indexer.backoff_max_ms,
+            ),
+            (
+                "graph_worker",
+                cfg.graph_worker.backoff_initial_ms,
+                cfg.graph_worker.backoff_max_ms,
+            ),
+            (
+                "embedding_worker",
+                cfg.embedding_worker.backoff_initial_ms,
+                cfg.embedding_worker.backoff_max_ms,
+            ),
+            (
+                "chunk_embedder",
+                cfg.chunk_embedder.backoff_initial_ms,
+                cfg.chunk_embedder.backoff_max_ms,
+            ),
+        ] {
+            assert_eq!((initial, max), (1_000, 30_000), "[{name}]");
+        }
+    }
+
+    #[test]
+    fn retry_backoff_missing_keys_use_serde_defaults() {
+        // 舊設定檔沒有這兩個鍵時仍能載入。
+        let section: GraphWorkerSection = serde_json::from_str(
+            r#"{"bind":"127.0.0.1:18086","consumer_group":"g","projection":"p","page_size":100}"#,
+        )
+        .unwrap();
+        assert_eq!(section.backoff_initial_ms, 1_000);
+        assert_eq!(section.backoff_max_ms, 30_000);
+        assert!(section.validate().is_ok());
+    }
+
+    #[test]
+    fn retry_backoff_rejects_zero_and_inverted() {
+        let err = GraphWorkerSection {
+            backoff_initial_ms: 0,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("initial = 0 應失敗");
+        assert!(err.contains("[graph_worker].backoff_initial_ms"), "{err}");
+
+        let err = EmbeddingWorkerSection {
+            backoff_max_ms: 0,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("max = 0 應失敗");
+        assert!(err.contains("[embedding_worker].backoff_max_ms"), "{err}");
+
+        let err = IndexerSection {
+            backoff_initial_ms: 5_000,
+            backoff_max_ms: 1_000,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("max < initial 應失敗");
+        assert!(err.contains("[indexer].backoff_max_ms"), "{err}");
+
+        let err = ChunkEmbedderSection {
+            backoff_initial_ms: 0,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("chunk_embedder initial = 0 應失敗");
+        assert!(err.contains("[chunk_embedder].backoff_initial_ms"), "{err}");
+    }
+
+    #[test]
+    fn retry_backoff_zero_via_env_fails_load() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_osint_overrides();
+        // SAFETY: 測試持有 ENV_LOCK，同一時間只有這支測試改環境變數。
+        unsafe { std::env::set_var("OSINT__GRAPH_WORKER__BACKOFF_INITIAL_MS", "0") };
+        let result = AppConfig::load_from(Some(&workspace_default()), None);
+        unsafe { std::env::remove_var("OSINT__GRAPH_WORKER__BACKOFF_INITIAL_MS") };
+        match result {
+            Err(ConfigError::InvalidRetryBackoff(msg)) => {
+                assert!(msg.contains("graph_worker"), "{msg}");
+            }
+            other => panic!("預期 InvalidRetryBackoff，得到 {other:?}"),
+        }
     }
 }

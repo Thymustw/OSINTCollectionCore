@@ -70,7 +70,7 @@ payload 裡的 `relationship_type` **刻意不用**。直接拿事件當內容�
 | `upserted` | `get_relationship(id)`。查到就投影；查不到（發出後又被刪，race）視同 `deleted`，log info 說明是 race 不是錯誤 |
 | `deleted` | 直接 `graph.delete_edge(id)`，不查 Postgres。`delete_edge` 本來就是冪等的 |
 
-`change_kind` 不是這兩個值是錯誤（不提交 offset）。缺欄位也是錯誤。
+`change_kind` 不是這兩個值、或缺欄位，都是**永久性**錯誤：寫 `failed_events` 後提交 offset（見下方「offset 提交規則」）。
 
 ## 冪等
 
@@ -84,22 +84,29 @@ payload 裡的 `relationship_type` **刻意不用**。直接拿事件當內容�
 
 consumer lag 仍寫進 `osint_queue_depth` gauge（給人／Prometheus 看）。graph-worker **自己不降速**：逐筆寫 Neo4j，沒有「一次送太大」的問題。collector 的跨服務背壓看的是 **normalizer** 在 `raw.collected` 上的 lag，不讀這個 gauge。
 
-## offset 只在成功或「優雅跳過」之後才提交
+## offset 提交規則：成功、永久性失敗才提交；暫時性失敗原地重試
+
+（KNOWN_GAPS §32，owner 裁決 2026-12-08）以前文件寫「失敗不 commit、讓 broker 重送」。**實測推翻**：
+`EventConsumer::next_envelope` 不會 seek 回失敗的位置，同一行程內下一則成功的 `commit_last` 會把 offset
+推過失敗那則，事件靜默遺失。現在兩種投影事件都走 `core_events::retry_in_place`：
 
 | 結果 | commit？ | 理由 |
 |---|---|---|
 | `relationship.changed`：`Applied`／`Deleted` | 是 | 已經寫進圖 |
 | `relationship.changed`：`SkippedNonEntity`／`SkippedRace` | 是 | 預期行為，重送結果一樣，卡住 partition 沒意義 |
-| `relationship.changed`：`StorageError`／Neo4j 連不上 | **否** | 這則邊還沒進圖；先提交會讓它永遠消失且沒有跡象 |
 | `cooccurrence.changed`：處理完（含 `skipped_*`、刪不存在的邊） | 是 | 已寫進圖或確定不該上圖 |
-| `cooccurrence.changed`：payload 不合格（`invalid`） | **是**，先寫 `failed_events` | 毒訊息，重送一樣壞（ADR-008） |
-| `cooccurrence.changed`：`StorageError`／Neo4j 連不上 | **否** | 整則重送；每對都是冪等 upsert／delete，已做完的對重做無害 |
+| **暫時性**錯誤（兩種事件）：Neo4j／PostgreSQL 連不上、逾時、連線池逾時、`StorageError::Unknown` | **否**，原地重試同一則 | 指數退避 `backoff_initial_ms` 起 ×2、封頂 `backoff_max_ms`，**不放棄、不讀下一則**。每對／每條邊都是冪等 upsert／delete，重做無害 |
+| **永久性**錯誤（兩種事件）：缺欄位、`change_kind` 不認得、共現 payload 不合格、`ConstraintViolation`／`CorruptionSuspected` | **是**，先寫 `failed_events` | 毒訊息，重送一樣壞（ADR-008）；`/ops/dlq` 可重放 |
+| 重試的退避中收到 SIGTERM／SIGINT | **否**，行程結束 | offset 停在這則之前，下次啟動**真的**會重送 |
 | `job.dispatched`：任何結果（含 rebuild 失敗、不認識的 job_type、transition 失敗） | **是** | job 已經跑完（或確定不該跑）；重送不會讓 already-failed 的 job 重跑 |
 
-關機（SIGTERM／SIGINT）時**不再**多 commit 一次：上一則成功時已經 commit 過；上一則失敗時必須留給 broker 重送。
+分類寫在 `GraphWorkerError::classify()`（`is_poison()`／`is_transient()` 都由它導出）。**不確定的錯誤歸暫時性**：
+寧可卡住讓 lag 長出來被看見，也不要靜默丟。代價是永久性錯誤若被誤判會卡在同一則——看
+`osint_graph_worker_retrying`（目前連續重試次數）與每 10 次一行的 warn log，處理方式見
+`docs/operations/OPERATIONS.md`「worker 卡在重試」。
 
-> ⚠️ **「重送」只在行程重啟前成立**：同一行程內下一則成功 commit 就會越過失敗那則（實測，KNOWN_GAPS §32）。
-
+關機（SIGTERM／SIGINT）時**不再**多 commit 一次：每一則在成功或永久性失敗時已經 commit 過；
+還在重試中的那一則刻意不 commit。
 
 **job 路徑的 rebuild 可中斷**（2026-11-18）：`process_dispatched_job(…, stop)` 走 `rebuild_interruptible`，
 每頁之間檢查 `core_observability::shutdown_watch` 的值，收到停止訊號回 `GraphWorkerError::Interrupted`，
@@ -185,7 +192,9 @@ checkpoint 與 rebuild 狀態寫失敗只 warn，不擋投影本身。理由同 
 | `osint_graph_worker_skipped_non_entity_total` | 因一端不是 Entity 而跳過 |
 | `osint_graph_worker_deleted_total` | `change_kind=deleted` |
 | `osint_graph_worker_race_total` | upserted 但 Postgres 已查不到（當刪除） |
-| `osint_graph_worker_errors_total` | 真正的失敗（不提交 offset） |
+| `osint_graph_worker_errors_total` | 永久性錯誤（寫 `failed_events` 後提交） |
+| `osint_graph_worker_retries_total` | 暫時性錯誤的原地重試次數（KNOWN_GAPS §32） |
+| `osint_graph_worker_retrying` | gauge：目前這一則已連續重試幾次；0 ＝ 沒有在重試。長時間不歸零就是卡住了 |
 | `osint_graph_worker_job_completed_total` | `graph_rebuild` job 跑完且成功 |
 | `osint_graph_worker_job_failed_total` | rebuild 回錯，或 job 狀態轉移失敗 |
 | `osint_graph_worker_job_ignored_total` | `job.dispatched` 的 `job_type` 不是 `graph_rebuild` |
@@ -207,6 +216,8 @@ checkpoint 與 rebuild 狀態寫失敗只 warn，不擋投影本身。理由同 
 | `consumer_group` | `osint-graph-worker` | Kafka group |
 | `projection` | `osint-graph` | ProjectionStore 用的投影名稱。改名等於換一個空投影，要跑 rebuild |
 | `page_size` | 100 | rebuild 每頁筆數（relationship 階段夾 1..=100、共現階段夾 1..=1000）。硬上限，沒有「不限」 |
+| `backoff_initial_ms` | 1000 | 暫時性錯誤原地重試的退避初始值（毫秒）。0 拒絕啟動 |
+| `backoff_max_ms` | 30000 | 退避上限（毫秒）。0 或小於初始值拒絕啟動 |
 
 ## 共現邊（`cooccurrence.changed`，ADR-016 D9 M4-3，2026-12-08）
 
@@ -328,7 +339,7 @@ Neo4j 連線用 `[storage.graph]` 的 `bolt_uri`／`username`／`password_secret
 1. **Document→Entity 的邊不會進圖**（見上；這是設計，不是還沒做）。
 2. **`--rebuild` 不刪多餘節點／relationship 邊**（見上；共現邊有 sweep）。要清幽靈節點必須 `--drop`。
 3. **沒有 `graph.sync.completed` 生產者**（見上）。
-4. **沒有 DLQ topic**。真正的失敗不提交 offset、靠 broker 重送；`relationship.changed` 的永久性錯誤（payload 缺欄位）目前也走同一條——缺欄位的事件會一直被重送。V0.1 同樣沒有 DLQ。（`cooccurrence.changed` 的不合格 payload 例外：寫 failed_events 後提交。）
+4. **沒有 DLQ topic**。永久性錯誤寫 PostgreSQL `failed_events`（ADR-008）後提交，`/ops/dlq` 重放；暫時性錯誤原地重試、不放棄（KNOWN_GAPS §32）。錯誤分類若把永久性誤判成暫時性，該 partition 會卡在那一則，需要人工處理（見 OPERATIONS.md「worker 卡在重試」）。
 5. **累加沒有樂觀鎖**。同一個投影跑兩個以上 writer 時 `objects_written` 會少算。V0.2 假設一個投影一個 writer。
 6. **不在 compose 的 `app` profile 裡**。Operations Center 整合（Step 6）之前用本機 `cargo run`。
 

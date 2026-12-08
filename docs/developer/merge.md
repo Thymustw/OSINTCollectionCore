@@ -15,8 +15,14 @@ MergeService<S: TransactionalStore>
   new(store, producer: Option<Arc<EventProducer>>)
   execute_merge(survivor_id, merged_id, reason, operator) -> Result<MergeHistory, MergeError>
   execute_merge_with_audit(survivor_id, merged_id, reason, operator, audit) -> Result<MergeHistory, MergeError>
+  execute_merge_for_candidate(candidate_id, survivor_id, merged_id, reason, operator) -> Result<MergeHistory, MergeError>
   undo_merge(merge_history_id) -> Result<(), MergeError>
 ```
+
+`execute_merge_for_candidate`（ADR-018 M-a）是 `POST /resolution-candidates/{id}/approve`
+的入口：在**同一筆交易**裡先把那筆候選 compare-and-set `pending → confirmed`，再做 merge。
+CAS 失敗（已被別人核准／駁回，或 id 不存在）回 `MergeError::CandidateNotPending`（API 409），
+整筆回滾；merge 失敗則候選維持 pending。
 
 `execute_merge` 是人工 merge 的入口（`audit = None`），內部轉呼叫 `execute_merge_with_audit`。
 `execute_merge_with_audit` 是 ADR-012 自動核准的入口，`audit` 帶 `auto_approval_audit` JSON。
@@ -36,6 +42,7 @@ MergeService<S: TransactionalStore>
 | POST | `/api/v1/entities/merge` | operator | 200（`MergeHistory`） |
 | POST | `/api/v1/merge-history/{id}/undo` | operator | 204 |
 | GET | `/api/v1/entities/{id}/merge-history` | viewer | 200 |
+| POST | `/api/v1/resolution-candidates/{id}/approve` | operator | 200（`{candidate, merge_history}`） |
 
 `reason` 空白回 400。型別不同回 400，已經被併掉／重複 undo 回 409。
 成功與失敗都寫稽核（`entity.merge`／`merge.undo`）。
@@ -61,6 +68,31 @@ tx.commit()
 完整列、repoint 後的完整列），不在 commit 後再查一次。`producer` 為 `None`
 時整段跳過。發送失敗只記 error，不讓 merge／undo 本身失敗——canonical store
 已經改完，重跑 `execute_merge` 會被 `AlreadyMerged` 擋住。
+
+## merge 與 resolution candidate 的同步（ADR-018 M-a）
+
+`execute_in_tx` 在寫完 `merged_into` 之後、**同一筆交易內**呼叫
+`update_pending_resolution_candidates_for_pair(survivor, merged, status)`：
+
+| merge 來源 | 這一對的 pending 候選（所有 method） |
+|---|---|
+| 人工（`audit = None`：`POST /entities/merge`、approve） | → `confirmed` |
+| 自動核准（`audit` 非 `None`） | → `auto_confirmed` |
+
+- 已處理（confirmed／rejected／auto_confirmed）的列不動。
+- merge 失敗整筆回滾，候選維持 pending。
+- 自動核准以前是 merge commit 之後在交易外逐筆補寫 `AutoConfirmed`（失敗只記 error）；
+  現在併進同一筆交易，那段補寫已移除。
+
+**loser 與其他 Entity 之間的 pending 候選：刻意保留 pending，不自動 reject。**
+理由：(1) 那些候選的「另一端」沒有被審過，自動 reject 等於替人做了一個沒人看過的
+否定判斷，而且 `rejected` 會被之後的 upsert 永久保護（重跑不會再打開）；
+(2) merge 可以 undo，undo 後 loser 恢復獨立，那些候選仍然有效；
+(3) 它們在全域待審佇列（`GET /resolution-candidates?status=pending`）裡看得到。
+代價：佇列裡會有一端已 `merged_into` 的候選。核准這種候選會被 merge 的前置檢查擋下
+（`AlreadyMerged` → 409），審核者要改審 survivor 那一對或直接 reject。
+沒有自動把這些候選「轉指」到 survivor——那需要改寫 `(a,b,method)` 自然鍵，
+可能撞上 survivor 既有的同 method 候選，留到有需求時再設計。
 
 ## 自動核准 merge 與人工 merge 的差異
 
@@ -90,6 +122,7 @@ tx.commit()
 5. **safe_repoint**：把等於 merged id 的那一端改成 survivor。
 6. alias／identifier／extraction 的 `entity_id` 改成 survivor。
 7. `merged.merged_into = Some(survivor_id)`（**不刪** merged 那一列）。
+7a. 這一對的 pending resolution candidate 結案（見上節）。
 8. 寫 `MergeHistory`（含 `repointed_references` 與 `merged_relationships`）。
    人工 merge 的 `auto_approval_audit` 是 `NULL`；自動核准 merge（ADR-012）的欄位
    包含決策路徑、分數、門檻快照，以及 LLM 路徑的完整 prompt 與回應。
@@ -130,6 +163,12 @@ merged 與 survivor 之間原本的直接關聯，repoint 後兩端會變成同�
 
 這不是效能上限（resolver 的 50／100 那種「漏比只影響排名」）；這裡漏收直接影響資料正確性。真的需要超過 100 條邊的 Entity merge，要先改 storage 契約，不要在 merge crate 假裝 1000 有用。
 
+### undo 不還原候選狀態
+
+merge 時結案的 resolution candidate（confirmed／auto_confirmed）在 `undo_merge` 後**維持原狀**，
+不會回到 pending。`MergeHistory` 沒有記錄改了哪些候選，要還原得先擴充它（ADR-018 M-a 未做）。
+undo 之後若要重新審這一對，目前只能看 `merge_history` 判斷。
+
 ### identifier 的 UNIQUE 不在 merge 路徑處理
 
 `(namespace, normalized_value)` 全域唯一，兩個 Entity 不可能同時持有同一個識別碼——第二次寫入在 entity-worker 就會變成 resolution candidate。所以 merge 搬 identifier 時不該撞號。若真的撞了，`put_entity_identifier` 回 `StorageError::Conflict`，整筆交易回滾。
@@ -148,6 +187,7 @@ merged 與 survivor 之間原本的直接關聯，repoint 後兩端會變成同�
 | `CollectionTruncated` | 某個 `list_*` 達到 100 筆 |
 | `ReferenceMissing`／`UnknownReferenceTable`／`UnknownReferenceColumn` | undo 時歷史與資料庫對不上 |
 | `MissingAbsorberSnapshot` | 碰撞紀錄缺少還原快照 |
+| `CandidateNotPending` | `execute_merge_for_candidate` 的候選已非 pending 或不存在（API 409） |
 | `Storage` | 底層 storage 錯誤（含 Conflict） |
 
 ## 測試
@@ -156,7 +196,9 @@ merged 與 survivor 之間原本的直接關聯，repoint 後兩端會變成同�
 cargo test -p merge
 ```
 
-`tests/sqlite.rs` 不接 Kafka（`producer = None`），只驗 merge／undo 的資料改寫。
+`tests/sqlite.rs` 不接 Kafka（`producer = None`），只驗 merge／undo 的資料改寫，
+以及 ADR-018 M-a 的候選同步（人工 → confirmed、自動 → auto_confirmed、已處理不動、
+loser 的其他候選保留 pending、merge 失敗候選維持 pending、approve 的 CAS 失敗整筆回滾）。
 `tests/events.rs` 對本機 Redpanda 真跑：safe_repoint 發 `"upserted"`、自迴圈
 execute 發 `"deleted"`、undo 發 `"upserted"`。EventConsumer 不暴露 Kafka
 message key，partition key 以 `correlation_id == relationship_id` 間接驗證。

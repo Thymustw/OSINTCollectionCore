@@ -190,6 +190,7 @@ AI 輔助自動合併設定（預設完全關閉）：
 | `auto_confirm_score` | `0.95` | 高於此分數自動確認合併 |
 | `llm_review_score` | `0.70` | 高於此分數才送給 LLM 審查 |
 | `max_auto_merges_per_resolve` | `3` | 一次 resolve 最多自動合併幾筆 |
+| `eligible_methods` | 十種基本比對方法 | 可以觸發自動合併的比對方法清單。不在清單裡的候選即使分數很高也不會自動合併，只能人工核准。名單比對、外部判定、本機模型複核這三種多段方法預設不在清單內；加進去會讓這些結果能直接觸發合併，啟動時會記警告。拼錯方法名稱會讓自動合併整個停用並記錯誤 |
 
 !!! warning "門檻數字尚未校準"
     預設值是以少量資料推論出的暫定值，沒有用真實 OSINT 語料驗證。生產環境啟用前建議先校準。
@@ -239,6 +240,17 @@ V0.3 發現引擎事件的 transactional outbox 郵差。業務寫入與事件�
 | `published_retention_hours` | `24` | 已送列保留幾小時後 purge。`0` = 不刪。必須 ≤ 168（7 天） |
 
 連不上 Redpanda 時仍寫列、不啟動郵差。待送列數見 `GET /api/v1/ops/discovery` 的 `event_outbox_pending`。
+
+### 投影服務的重試間隔（`[indexer]`、`[graph_worker]`、`[embedding_worker]`、`[chunk_embedder]`）
+
+這四個服務遇到暫時性錯誤時，會原地重試同一則事件，間隔從 `backoff_initial_ms` 起每次加倍，最多 `backoff_max_ms`，不會放棄。
+
+| 鍵 | 預設值 | 說明 |
+|---|---|---|
+| `backoff_initial_ms` | `1000` | 第一次重試前等多久（毫秒）。不可為 `0` |
+| `backoff_max_ms` | `30000` | 重試間隔上限（毫秒）。不可為 `0`，且必須 ≥ `backoff_initial_ms` |
+
+設成 `0` 或上限小於起點時，服務啟動會失敗並說明是哪個鍵。
 
 ### `[discovery_worker]`
 

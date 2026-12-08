@@ -18,11 +18,14 @@
 use std::time::Duration;
 
 use core_config::AppConfig;
-use core_events::{EventConsumer, EventTopic};
+use core_events::{
+    EventConsumer, EventTopic, RetryBackoff, RetryOutcome, RetryReport, event_subject,
+    failed_event_for, retry_in_place,
+};
 use core_observability::{MetricsRegistry, init_tracing};
 use embedding_worker::schema as entity_schema;
 use embedding_worker::service::RebuildOptions;
-use embedding_worker::{EmbeddingWorker, serve_health};
+use embedding_worker::{EmbeddingWorker, EmbeddingWorkerError, serve_health};
 use std::sync::Arc;
 
 use storage_core::HealthProvider;
@@ -39,6 +42,12 @@ const IDLE_POLL: Duration = Duration::from_secs(30);
 const LAG_PROBE_EVERY: u64 = 10;
 /// 量 lag 的逾時。量不到就當作沒有 lag，不要讓它擋住投影。
 const LAG_TIMEOUT: Duration = Duration::from_secs(2);
+/// 原地重試次數 counter（KNOWN_GAPS §32）。
+const METRIC_RETRIES: &str = "osint_embedding_worker_retries_total";
+/// 目前連續重試次數 gauge（0 ＝ 沒有在重試）。
+const METRIC_RETRYING: &str = "osint_embedding_worker_retrying";
+/// 永久性錯誤（寫 failed_events 後提交）的 counter。
+const METRIC_ERRORS: &str = "osint_embedding_worker_errors_total";
 
 #[tokio::main]
 async fn main() {
@@ -111,6 +120,11 @@ async fn run() -> Result<(), String> {
         ParsedArgs::Run(args) => args,
     };
     let cfg = AppConfig::load().map_err(|err| err.to_string())?;
+    let backoff = RetryBackoff::from_millis(
+        cfg.embedding_worker.backoff_initial_ms,
+        cfg.embedding_worker.backoff_max_ms,
+    )
+    .map_err(|err| format!("[embedding_worker] 退避設定不合法：{err}"))?;
 
     let dsn = cfg
         .storage
@@ -252,7 +266,14 @@ async fn run() -> Result<(), String> {
         "embedding-worker 開始消費 entity.extracted"
     );
 
-    consume_loop(&service, &consumer, &metrics).await;
+    consume_loop(
+        &service,
+        &consumer,
+        &metrics,
+        &cfg.embedding_worker.consumer_group,
+        backoff,
+    )
+    .await;
     Ok(())
 }
 
@@ -299,22 +320,28 @@ async fn connect_embedding_cache(
 
 /// 消費迴圈。逐則處理，沒有批次。
 ///
-/// # offset 提交規則
+/// # offset 提交規則（KNOWN_GAPS §32，owner 裁決 2026-12-08）
 ///
-/// 真的失敗（Postgres／OpenSearch 連不上、非預期 `StorageError`）**不 commit**，
-/// 讓 broker 重送。先提交再寫的話，寫入失敗或行程被殺時那則向量會永遠不進
-/// 投影，而且沒有任何跡象。
+/// * 成功 → commit。
+/// * **暫時性**錯誤（PostgreSQL／OpenSearch／ml-commons 連不上、逾時、heap 斷路器、模型未部署、
+///   不確定的錯誤）→ [`retry_in_place`] 指數退避後**原地重試同一則**，不放棄、不讀下一則、
+///   不 commit。以前寫的「不 commit、讓 broker 重送」在同一行程內不成立：`next_envelope`
+///   不會 seek 回去，下一則成功的 `commit_last` 會把 offset 推過失敗那則（事件靜默遺失）。
+/// * **永久性**錯誤（payload 缺 `document_id`、資料違反約束、列解碼失敗）→ 寫 failed_events
+///   （ADR-008）後 commit。
+/// * 退避中收到 SIGTERM／SIGINT → **不 commit**，結束；offset 停在這則之前，下次啟動重送。
 ///
-/// `update_fields` 重試耗盡仍 NotFound（indexer lag）**仍 commit**：卡住
-/// partition 等 indexer 沒有意義——indexer 可能永遠寫不進去（mapping 不符）。
-/// 漏寫靠 `--rebuild` 回填。這與 indexer 永久性 bulk 失敗同一慣例。
+/// 分類見 [`EmbeddingWorkerError::classify`]。
 ///
-/// SIGINT **不**額外 commit：上一則成功時已經 commit 過；上一則失敗時必須
-/// 留給 broker 重送。關機時再 commit 一次會把失敗那則吃掉。
+/// `update_fields` 重試耗盡仍 NotFound（indexer lag）是**成功**路徑（`process_extracted`
+/// 回 Ok、`update_fields_exhausted` +1）：卡住 partition 等 indexer 沒有意義——indexer 可能
+/// 永遠寫不進去（mapping 不符）。漏寫靠 `--rebuild` 回填。
 async fn consume_loop(
     service: &EmbeddingWorker<PostgresCanonicalStore, MlCommonsEmbeddingProvider, OpenSearchStore>,
     consumer: &EventConsumer,
     metrics: &MetricsRegistry,
+    consumer_group: &str,
+    backoff: RetryBackoff,
 ) {
     let mut processed = 0_u64;
     // 只註冊一次：處理事件期間到的 SIGTERM 也不會漏（見 core_observability::shutdown_watch）。
@@ -322,14 +349,30 @@ async fn consume_loop(
     loop {
         tokio::select! {
             _ = stop.changed() => {
+                // 不在這裡 commit：每一則在處理完（成功或永久性失敗）時已經 commit 過。
                 tracing::info!("收到停止訊號（SIGTERM／SIGINT），embedding-worker 結束");
                 break;
             }
             result = consumer.next_envelope(IDLE_POLL) => {
                 match result {
                     Ok(envelope) => {
-                        match service.process_extracted(&envelope.payload).await {
-                            Ok(report) => {
+                        let subject = event_subject(consumer, &envelope);
+                        let report = RetryReport {
+                            metrics,
+                            retries_metric: METRIC_RETRIES,
+                            retrying_metric: METRIC_RETRYING,
+                            subject: &subject,
+                        };
+                        let outcome = retry_in_place(
+                            &stop,
+                            backoff,
+                            &report,
+                            || service.process_extracted(&envelope.payload),
+                            EmbeddingWorkerError::classify,
+                        )
+                        .await;
+                        match outcome {
+                            RetryOutcome::Done { value: report, .. } => {
                                 tracing::info!(
                                     event_id = %envelope.id,
                                     document_id = ?report.document_id,
@@ -339,18 +382,26 @@ async fn consume_loop(
                                     update_fields_exhausted = report.update_fields_exhausted,
                                     "entity.extracted 已處理"
                                 );
-                                if let Err(err) = consumer.commit_last() {
-                                    tracing::warn!(error = %err, "commit offset 失敗");
-                                }
                             }
-                            Err(err) => {
-                                metrics.inc("osint_embedding_worker_errors_total", 1);
+                            RetryOutcome::Permanent { error, attempts } => {
+                                metrics.inc(METRIC_ERRORS, 1);
                                 tracing::error!(
-                                    error = %err,
+                                    error = %error,
                                     event_id = %envelope.id,
-                                    "處理 entity.extracted 失敗，不提交 offset，這則事件會被重送"
+                                    "處理 entity.extracted 永久性失敗（重送一樣壞），記 failed_events 後提交 offset"
                                 );
+                                record_failed_event(service, consumer, consumer_group, &envelope, &error, attempts).await;
                             }
+                            RetryOutcome::Stopped { .. } => {
+                                tracing::info!(
+                                    event_id = %envelope.id,
+                                    "重試中收到停止訊號，這則未提交，embedding-worker 結束（下次啟動重送）"
+                                );
+                                break;
+                            }
+                        }
+                        if let Err(err) = consumer.commit_last() {
+                            tracing::warn!(error = %err, "commit offset 失敗");
                         }
                         processed += 1;
                         if processed.is_multiple_of(LAG_PROBE_EVERY) {
@@ -367,6 +418,31 @@ async fn consume_loop(
                 }
             }
         }
+    }
+}
+
+/// 永久性錯誤寫進 failed_events（ADR-008）。寫入失敗只 warn——不能因此卡住 partition。
+async fn record_failed_event(
+    service: &EmbeddingWorker<PostgresCanonicalStore, MlCommonsEmbeddingProvider, OpenSearchStore>,
+    consumer: &EventConsumer,
+    consumer_group: &str,
+    envelope: &core_events::EventEnvelope,
+    err: &EmbeddingWorkerError,
+    attempts: u32,
+) {
+    use storage_core::RelationalStore;
+    let Some(failed) = failed_event_for(
+        consumer,
+        consumer_group,
+        envelope,
+        err.to_string(),
+        attempts,
+    ) else {
+        tracing::warn!(event_id = %envelope.id, "取不到 offset 座標，這則毒訊息不會寫進 failed_events");
+        return;
+    };
+    if let Err(store_err) = service.store().put_failed_event(&failed).await {
+        tracing::warn!(error = %store_err, "寫入 failed_events 失敗，事件仍會照常提交 offset");
     }
 }
 

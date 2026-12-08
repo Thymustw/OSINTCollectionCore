@@ -102,6 +102,12 @@ pub enum MergeError {
         absorber_id: RelationshipId,
     },
 
+    #[error(
+        "Resolution candidate `{id}` 不存在或已不是 pending（可能剛被別人核准／駁回）。\
+         這次 merge 已回滾。請重新讀取候選狀態"
+    )]
+    CandidateNotPending { id: Uuid },
+
     #[error(transparent)]
     Storage(#[from] StorageError),
 }

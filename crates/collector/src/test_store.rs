@@ -594,6 +594,7 @@ impl RelationalStore for MemoryConnectorStore {
     async fn list_resolution_candidates(
         &self,
         _: Option<ResolutionStatus>,
+        _: Option<&str>,
         _: Option<ResolutionCandidateId>,
         _: u32,
     ) -> Result<Vec<ResolutionCandidate>, StorageError> {
@@ -614,6 +615,30 @@ impl RelationalStore for MemoryConnectorStore {
         _: ResolutionStatus,
         _: chrono::DateTime<Utc>,
     ) -> Result<bool, StorageError> {
+        Self::unused()
+    }
+    async fn upsert_resolution_candidate(
+        &self,
+        _: &ResolutionCandidate,
+    ) -> Result<ResolutionCandidate, StorageError> {
+        Self::unused()
+    }
+    async fn update_resolution_candidate_status_if(
+        &self,
+        _: ResolutionCandidateId,
+        _: ResolutionStatus,
+        _: ResolutionStatus,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<bool, StorageError> {
+        Self::unused()
+    }
+    async fn update_pending_resolution_candidates_for_pair(
+        &self,
+        _: EntityId,
+        _: EntityId,
+        _: ResolutionStatus,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<u64, StorageError> {
         Self::unused()
     }
     async fn put_seed(&self, _: &Seed) -> Result<(), StorageError> {

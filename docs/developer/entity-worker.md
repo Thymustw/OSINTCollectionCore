@@ -383,11 +383,11 @@ Account 的 namespace 從 `attributes.platform` 決定，不是從 `entity_type`
 
 1. `find_entity_identifier_owner` 拿既有 owner
 2. `resolver::resolution_candidate_from_identifier_conflict` 組候選
-3. `put_resolution_candidate`
+3. `upsert_resolution_candidate`（依 `(a, b, method)` upsert，ADR-018 M-a）
 
 identifier 衝突與候選建立是 resolution 的旁支，**不讓核心抽取失敗**。
-`put_resolution_candidate` 自己再撞 `Conflict`（同一對同一方法已存在）視為正常，
-info log。其他錯誤 error log。Entity 已經寫進去了，這裡回 `Err` 只會讓整份
+同一對已有 exact_identifier 候選時沿用既有列（pending 刷新 evidence、已處理不動），
+info log。錯誤 error log。Entity 已經寫進去了，這裡回 `Err` 只會讓整份
 Document 重試、永遠過不了。
 
 同一型別、同一 `normalized_name` 的兩份文件**不會**走到這條路——Entity 自然鍵

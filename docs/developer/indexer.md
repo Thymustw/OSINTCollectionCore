@@ -214,6 +214,8 @@ claim 會讓「重建」變成需要先刪 claim 才能跑。
 | `bulk_max_retries` | 3 | 暫時性失敗的重試次數 |
 | `lag_threshold` | 5000 | 超過就降速 |
 | `backpressure_sleep_ms` | 200 | 降速的基礎延遲 |
+| `backoff_initial_ms` | 1000 | 整批／單則暫時性失敗原地重試的退避初始值（毫秒）。0 拒絕啟動 |
+| `backoff_max_ms` | 30000 | 原地重試退避上限（毫秒）。0 或小於初始值拒絕啟動 |
 
 `batch_size = 200` 的依據：OpenSearch 官方建議 bulk 抓 5–15 MB。本專案的 `_source`
 平均 10–40 KB（body 上限 256 KiB），200 筆落在 2–8 MB。
@@ -311,6 +313,22 @@ checkpoint 與重建狀態是**可觀測性，不是資料路徑**：文件已�
 先提交再送出的話，flush 失敗或行程中途被殺時，那一批文件會**永遠不進 index**，
 而且不會有任何跡象——offset 已經往前走了，broker 不會再送一次。
 反過來（先送出再提交）最壞只是重送，而 `_id` 是 `Document.id`，重送是覆寫。
+
+### 失敗時原地重試，不讀下一則（KNOWN_GAPS §32，2026-12-08）
+
+以前寫「bulk 失敗整批不提交、讓 broker 重送」。**實測推翻**：`next_envelope` 不會 seek 回去，
+下一批 flush 成功的 `commit_last` 會把 offset 推過失敗的那一批。另外 `prepare`（讀 PostgreSQL）失敗
+原本是「log 後跳過」，同樣會被下一次 commit 帶過——這條原本沒列在 §32 裡，一起修了。現在：
+
+| 失敗 | 分類（`IndexerError::classify()`） | 處理 |
+|---|---|---|
+| 整批 `flush`：OpenSearch 連不上、`bulk_max_retries` 用完仍 429/503（`BulkRetriesExhausted`）、bulk 回非 2xx | 暫時 | 原地重試**整批**（`backoff_initial_ms` 起 ×2、封頂 `backoff_max_ms`），不放棄、不讀下一則、不 commit。重送整批是 upsert 覆寫，不會重複 |
+| 單則 `prepare`：PostgreSQL 連不上、逾時、連線池逾時 | 暫時 | 原地重試同一則，不讀下一則 |
+| 逐筆 400（mapping 不符） | 永久 | 不變：在 `FlushReport.permanent_failures`，記 log＋metric 後照常提交 |
+| payload 缺 `document_id`、`ConstraintViolation`／`CorruptionSuspected` | 永久 | 寫 `failed_events` 後繼續；這則的 offset 由本批 commit 一起帶過 |
+| 重試的退避中收到 SIGTERM／SIGINT | — | **不 commit**，行程結束。手上未送出的批次與已讀未提交的事件下次啟動重送 |
+
+`bulk_max_retries` 的內層重試（只重送失敗那幾筆、200 ms 起）照舊；用完才交給外層的原地重試。
 
 ## Backpressure
 
@@ -472,6 +490,9 @@ V0.1 沒有可查詢的進度 endpoint；長時間重建請看 log 或 `/metrics
 | `osint_indexer_bulk_retry_exhausted_total` | 重試用盡 |
 | `osint_indexer_bulk_permanent_total` | 永久性失敗的文件數 |
 | `osint_indexer_backpressure_total` | 觸發降速的次數 |
+| `osint_indexer_retries_total` | 單則 `prepare` 或整批 `flush` 暫時性失敗的原地重試次數（KNOWN_GAPS §32） |
+| `osint_indexer_retrying` | gauge：目前連續重試幾次；0 ＝ 沒有在重試 |
+| `osint_indexer_errors_total` | 單則永久性錯誤（寫 `failed_events`） |
 | `osint_indexer_entities_truncated_total` | extraction 達到查詢上限（entity 不完整） |
 
 ## 已知限制

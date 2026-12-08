@@ -10,11 +10,13 @@ description = "Event envelope v1 與 Redpanda producer/consumer"
 [dependencies]
 chrono = { workspace = true }
 core-model = { workspace = true }
+core-observability = { workspace = true }
 rdkafka = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 uuid = { workspace = true }
 
 [features]
@@ -25,3 +27,5 @@ test-support = []
 core-events = { path = ".", features = ["test-support"] }
 dotenvy = { workspace = true }
 storage-core = { workspace = true }
+# retry 單元測試用虛擬時鐘（start_paused），不真的睡 30 s。
+tokio = { workspace = true, features = ["test-util"] }

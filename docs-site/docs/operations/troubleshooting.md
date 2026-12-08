@@ -167,6 +167,29 @@ curl -s http://127.0.0.1:18091/ready
 
 ---
 
+### 搜尋、向量或關聯圖停止更新，積壓一直上升
+
+**症狀**：`GET /api/v1/ops/queues` 裡 `indexer`、`graph-worker`、`embedding-worker` 或 `chunk-embedder` 的積壓持續上升，新文件搜不到或圖上沒出現。
+
+**原因**：這幾個服務遇到暫時性錯誤（資料庫、圖資料庫、搜尋引擎或推論服務連不上、逾時）時，會停在同一則事件上反覆重試，
+等後端恢復才往下走。這是刻意的：跳過去會讓那則事件永遠漏掉。
+
+**確認它在重試**：看各服務的 `/metrics`，`_retrying` 不是 0 就代表正卡在某一則，數字是已連續重試幾次。
+
+```bash
+for p in 18085 18086 18087 18092; do curl -s http://127.0.0.1:$p/metrics | grep -E '_retrying |_retries_total '; done
+```
+
+**解法**：
+
+1. 看 `GET /api/v1/ops/health`，把掛掉的後端拉起來。恢復後服務會自動從卡住的那則繼續，不用重啟。
+2. 後端都正常，但 `_retrying` 還是一直增加：可能是某一則事件的資料有問題，卻被當成暫時性錯誤。
+   看服務 log 裡含「原地重試」的那幾行，記下事件位置與錯誤原文，交給維運人員處理（維運手冊有完整步驟）。
+
+停掉服務時，正在重試的那則不會被標記為已處理，重啟後會再處理一次（處理是覆寫，重複處理安全）。
+
+---
+
 ### 關聯圖查不到東西，或數量對不上
 
 **症狀**：圖查詢（鄰居、關聯）回空結果或比預期少；`GET /api/v1/ops/graph` 的 `rebuild.state` 卻顯示 `completed`。
@@ -184,7 +207,7 @@ curl -s http://127.0.0.1:18080/api/v1/ops/graph \
 | 看到 | 原因 | 解法 |
 |---|---|---|
 | `entity_nodes.neo4j` 是 0，`pg` 不是 0 | 關聯圖是空的（被清空過，或從沒建過） | `make rebuild-graph` |
-| 某一項 `diff` 是負數 | 圖上少了資料（更新通知遺失或寫入失敗） | `make rebuild-graph` |
+| 某一項 `diff` 是負數 | 圖上少了資料（舊版本遺失的更新通知、記進失敗事件紀錄的事件，或寫入失敗） | 先看 `GET /api/v1/ops/failed-events`；再 `make rebuild-graph` |
 | `cooccurrence_edges.diff` 是正數 | 圖上留著資料庫已沒有的共現關係 | `make rebuild-graph`（會清掉多餘的共現關係） |
 | `relationship_edges.diff` 或 `entity_nodes.diff` 是正數 | 資料庫已刪除的實體或關聯還留在圖上；增量重建不刪這兩種 | `make rebuild-graph-drop`（重建期間圖查詢結果會變少） |
 | `rebuild.cooccurrence.sweep` 是 `skipped` | 上次重建中途失敗或被停止，多餘的共現關係沒有清 | 看 `rebuild.last_error`，處理後重跑 `make rebuild-graph` |

@@ -28,6 +28,9 @@
 ```
 候選群組（同一對 Entity、可能多筆不同 method）
    ↓
+只留 method 在 eligible_methods 白名單內的候選（ADR-018 Q7）
+   ├─ 一筆都不剩 → Pending（reason「沒有 eligible_methods 白名單內的候選」）
+   ↓
 取分數最高一筆為代表（best）
    ↓
 ┌─ best.score < llm_review_score（預設 0.70）
@@ -49,9 +52,14 @@
 ```
 
 `commit_auto_merge` 成功後：
-1. 呼叫 `execute_merge_with_audit`（寫 `merge_history`，含 `auto_approval_audit` JSON）
-2. 把這對 Entity 的所有 Pending 候選標為 `AutoConfirmed`（`update_resolution_candidate_status`）
-3. 回傳 `AutoApprovalOutcome::Merged { merge_history_id }`
+1. 呼叫 `execute_merge_with_audit`（寫 `merge_history`，含 `auto_approval_audit` JSON）。
+   merge 在**同一筆交易**裡把這對 Entity 的所有 pending 候選（不論 method、不論在不在
+   白名單）標為 `AutoConfirmed`（ADR-018 M-a，見 `docs/developer/merge.md`）。
+   以前是 merge commit 後在交易外逐筆補寫、失敗只記 error，已移除。
+2. 回傳 `AutoApprovalOutcome::Merged { merge_history_id }`
+
+`auto_approval_audit.all_candidate_scores` 只列**白名單內**的候選——白名單外的候選
+不是判斷依據，不該出現在「為什麼 merge」的紀錄裡。
 
 任何步驟失敗（包含 merge 本身失敗）都收斂成 `AutoApprovalOutcome::Pending`，不往上拋錯誤。
 這是刻意設計：`CLAUDE.md §5`「AI failure must not block base ingestion」。
@@ -107,6 +115,30 @@ LLM 預期回傳以下格式的 JSON：
 | `llm_review_score` | `0.70` | ⚠️ 分數在 `[llm_review_score, auto_confirm_score)` 送 LLM。⚠️ 未驗證，見下方警告 |
 | `max_auto_merges_per_resolve` | `3` | 單次 `resolve_entity` 呼叫最多觸發幾筆自動 merge，防止連環效應 |
 | `survivor_strategy` | `"source"` | 自動核准後的 survivor 選擇策略。V0.2 只有 `"source"`（呼叫 `resolve_entity` 的目標 Entity 存活） |
+| `eligible_methods` | SPEC §6 十種既有方法 | 可參與自動核准的 method 白名單（ADR-018 Q7），見下節 |
+
+### `eligible_methods`（ADR-018 Q7）
+
+白名單外的候選**完全不影響**自動核准：不參與取最高分、不能觸發 merge、不出現在稽核分數清單。
+
+預設值：`exact_identifier`、`normalized_name`、`alias`、`domain`、`url`、`account_handle`、
+`email`、`external_id`、`semantic_similarity`、`graph_context`——也就是 ADR-018 之前全部
+既有方法，維持既有行為不變。其中現況真的會寫候選的是 `exact_identifier`（entity-worker）、
+`normalized_name`／`alias`／`domain`／`account_handle`（resolve_entity）；`semantic_similarity`
+在 API 組裝的是 unsupported embedder（回空）；`graph_context` 走獨立 endpoint，不進
+自動核准評估（ADR-012 Decision 11）；`url`／`email`／`external_id` 沒有產生者。
+
+ADR-018 的 `reference_list`／`external_decision`／`local_llm_review` 預設**不在**白名單
+（owner 裁決 Q7）。組裝端（`core-api`、`stix-worker`）啟動時呼叫
+`resolver::vet_eligible_methods`：
+
+| 設定 | 行為 |
+|---|---|
+| 含未知名稱（不在 `core_model::RESOLUTION_METHODS`，例如拼錯） | `error!` 並**強制停用**自動核准。選擇拒絕而不是 warn 後照用：拼錯的名字會讓該 method 靜默失去資格，跑起來不報錯、只是永遠不 merge |
+| 含 ADR-018 三種方法 | `warn!`：這讓名單／外部 decision／本機 LLM 的結果可觸發自動 merge，與 CLAUDE.md §5 衝突（ADR-018 Q7） |
+| 空清單 | `warn!`：自動核准永遠不會觸發 |
+
+`enabled = false` 時不做這個檢查（不讀的設定不報錯）。
 
 ### `[auto_approval.llm]`
 
@@ -377,5 +409,6 @@ curl -s -X POST http://127.0.0.1:18080/api/v1/merge-history/<id>/undo \
 - `docs/developer/merge.md`（`execute_merge`／`undo_merge` 的完整說明）
 - `docs/developer/resolver.md`（五個掃描方法、`exact_identifier` 衝突 helper）
 - `docs/developer/schema-v0.2.md`（migration 0012、`auto_approval_audit` 欄位）
-- `docs/developer/storage-adapters.md`（`update_resolution_candidate_status`）
+- `docs/developer/storage-adapters.md`（`update_pending_resolution_candidates_for_pair`、`upsert_resolution_candidate`）
+- `docs/adr/ADR-018-multi-stage-entity-resolution.md`（Q7：`eligible_methods` 白名單）
 - `docs/architecture/LOCAL_AI.md`（本地 AI runtime 契約，不綁定特定模型/量化/runtime）

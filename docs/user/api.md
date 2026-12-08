@@ -209,6 +209,34 @@ curl -s $API/raw/$RAW_ID -H "Authorization: Bearer $TOKEN"
 curl -s "$API/raw/$RAW_ID?body=true" -H "Authorization: Bearer $TOKEN"   # 連內容一起
 ```
 
+### 審核實體合併候選
+
+系統找到「可能是同一個實體」的兩筆資料時，會建立一筆**合併候選**（pending）。
+全部待審的候選集中在一個佇列：
+
+```bash
+# 待審佇列（viewer 以上）。method 可省略，例如 alias／domain／exact_identifier
+curl -s "$API/resolution-candidates?status=pending&limit=50" -H "Authorization: Bearer $TOKEN"
+
+# 核准＝合併（operator 以上）。survivor_id 選要留下的那一端（候選的 entity_a_id 或 entity_b_id）
+curl -s -X POST $API/resolution-candidates/$CAND_ID/approve \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"survivor_id": "'$KEEP_ID'", "reason": "官方網域相同"}'
+
+# 駁回（operator 以上）。reason 可省略
+curl -s -X POST $API/resolution-candidates/$CAND_ID/reject \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"reason": "同名但不同組織"}'
+```
+
+- 只有 pending 的候選能核准或駁回；已處理的回 **409**。
+- 核准時若合併失敗（例如兩端類型不同、其中一端已經被合併過），候選維持 pending。
+- 核准或直接用 `POST /entities/merge` 合併後，這兩個實體之間其他待審候選也會一起標成已確認。
+  被併掉的那一端與**其他**實體之間的候選維持 pending，仍在佇列裡，請另外處理。
+- 同一對實體重新跑 `POST /entities/{id}/resolve` 會更新待審候選的分數與證據；
+  已核准／已駁回的不會被改回 pending。
+- 要推翻已完成的合併用 `POST /merge-history/{id}/undo`；撤銷不會把候選改回 pending。
+
 **全文搜尋**用 `POST /search`（條件有巢狀結構，所以用 POST 而不是 query string），
 語法見 `docs/user/search.md`。
 
@@ -449,7 +477,7 @@ curl -s -X POST $API/jobs/$JOB_ID/retry -H "Authorization: Bearer $TOKEN"
 |---|---|---|
 | 401 | 沒帶 token，或 token 無效／過期／已撤銷 | 換一把 |
 | 403 | 角色不夠（viewer 想寫） | 用 operator 以上的憑證 |
-| 409 | 你指定的 id 已經存在；或工作狀態不允許重試 | 改用 PATCH、或省略 id |
+| 409 | 你指定的 id 已經存在；或工作狀態不允許重試；或合併候選已不是 pending | 改用 PATCH、或省略 id；候選請重新讀取狀態 |
 | 412 | 有人在你讀取之後改過這筆 | 重新讀一次，再套用你的改動 |
 | 413 | 要拿的原始內容太大 | 去掉 `?body=true`，或請管理者調高上限 |
 | 422 | 你引用的資源不存在（例如 connector 的 source） | 先建立它 |

@@ -48,8 +48,21 @@ payload 只用 `document_id`。段落文字、id、段數一律從 PostgreSQL �
 **退避中收到 SIGTERM／SIGINT**：這則**不提交** offset，行程結束；下次啟動 Redpanda 重送同一則。
 寫入是覆寫，所以重送安全。
 
-永久性錯誤與其他錯誤（PostgreSQL、OpenSearch bulk 失敗）都寫一列 `failed_events`（ADR-008），再照常提交，
-一則毒訊息不會卡住 partition。
+### 推論以外的錯誤（KNOWN_GAPS §32，2026-12-08 起）
+
+以前「其他錯誤（PostgreSQL、OpenSearch bulk 失敗）一律寫 `failed_events` 後提交」——暫時停機時會把整段流量倒進
+DLQ。現在 main 外層用 `core_events::retry_in_place` 包住整份文件（與 graph-worker／embedding-worker／indexer 共用）：
+
+| 錯誤（`ChunkEmbedderError::classify()`） | 分類 | 處理 |
+|---|---|---|
+| PostgreSQL／OpenSearch 連不上、逾時、連線池逾時、`Unknown` | 暫時 | 整份文件原地重試，退避同上（共用 `backoff_initial_ms`／`backoff_max_ms`），不放棄、不 commit |
+| bulk 失敗且**每一筆**都是 429／5xx（`Bulk { all_retryable: true }`） | 暫時 | 同上 |
+| bulk 至少一筆 400（mapping 不符） | 永久 | 寫 `failed_events` 後提交 |
+| 推論 4xx／格式不符、payload 缺 `document_id`、`ConstraintViolation`／`CorruptionSuspected` | 永久 | 寫 `failed_events` 後提交 |
+
+推論暫時性失敗**仍在內層**退避重試那一批（不重做已寫入的批），不會冒到外層。
+`osint_chunk_embed_failed_total`／`failed_jobs` 只在**永久性**時 +1（以前每次錯誤都加）。
+外層重試也累加 `osint_chunk_embed_retries_total`，並更新 gauge `osint_chunk_embed_retrying`（目前連續次數，0 ＝ 沒在重試；推論內層退避不更新它）。
 
 ## 慢批暫停（讓出 CPU）
 
@@ -156,7 +169,7 @@ core-api 的 Operations Center 路由（viewer 以上，唯讀、不寫稽核）
 
 metric：
 - `osint_chunk_embed_documents_total`、`_vectors_total`、`_removed_total`、`_cleared_total`
-- `osint_chunk_embed_retries_total`、`_slow_pauses_total`、`_failed_total`
+- `osint_chunk_embed_retries_total`（推論內層＋外層原地重試）、`osint_chunk_embed_retrying`（外層連續重試次數 gauge）、`_slow_pauses_total`、`_failed_total`（只算永久性）
 - 共用的 `osint_queue_depth`（consumer lag，每 10 則或閒置逾時時量一次）、處理延遲、`failed_jobs`
 
 ## 設定（`[chunk_embedder]`）
@@ -171,7 +184,7 @@ metric：
 | `inference_timeout_secs` | 60 | 單次推論請求逾時（逾時算暫時性錯誤） |
 | `index` | `osint-chunks` | core-api 的 `/ops/chunks` 也讀這個值 |
 | `batch_size` | 8 | 1..=32（推論服務單次上限 32），超出啟動失敗 |
-| `backoff_initial_ms`／`backoff_max_ms` | 1000／30000 | |
+| `backoff_initial_ms`／`backoff_max_ms` | 1000／30000 | 推論退避與外層原地重試共用。0 或上限小於初始值拒絕啟動（core-config 驗證） |
 | `slow_factor` | 3.0 | 必須 > 1 |
 | `slow_pause_ms` | 2000 | |
 | `rebuild_page_size` | 100 | |

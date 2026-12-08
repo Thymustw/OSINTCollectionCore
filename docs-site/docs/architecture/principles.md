@@ -63,7 +63,7 @@
 **怎麼做到：**
 - Entity 和 Relationship 使用 UUID v5（確定性 ID），重複插入靠 `ON CONFLICT DO NOTHING` 處理
 - 搜尋索引用 Document ID 當 OpenSearch `_id`，重送是覆寫
-- Consumer 在成功處理後才提交 offset，失敗時不提交，確保下次重試
+- 消費者（consumer）在成功處理後才提交 offset（處理進度）。遇到暫時性錯誤（資料庫或搜尋引擎暫時連不上）時，原地等待後重試同一則，不跳到下一則；確定是資料本身壞掉的事件，記進失敗事件紀錄後才往下走，之後可以手動重送
 
 ---
 

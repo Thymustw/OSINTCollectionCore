@@ -494,8 +494,8 @@ impl EntityWorker {
     ///
     /// * `put_entity_identifier` 成功 → 沒事。
     /// * `StorageError::Conflict`（另一個 Entity 已佔 `(namespace, normalized_value)`）
-    ///   → 查 owner、組 `exact_identifier` 候選、`put_resolution_candidate`。
-    ///   候選本身再撞 `Conflict`（同一對同一方法已存在）視為正常，info log。
+    ///   → 查 owner、組 `exact_identifier` 候選、`upsert_resolution_candidate`
+    ///   （依 (a,b,method) upsert，同一對已存在時沿用原 id，ADR-018 M-a）。
     ///   查不到 owner 或其他錯誤：error log。
     /// * 其他 `StorageError`：error log。DB 掛了下一筆 Entity 還是會失敗，
     ///   不會因為這裡吞掉而讓整次抽取假裝成功。
@@ -583,22 +583,26 @@ impl EntityWorker {
         }
         let candidate =
             resolver::resolution_candidate_from_identifier_conflict(&owner, identifier.entity_id);
-        match self.store.put_resolution_candidate(&candidate).await {
-            Ok(()) => {
+        // ADR-018 M-a：依 (a,b,method) upsert。同一對重跑時刷新 pending 列、
+        // 沿用原 id；已被人工／自動處理的不動。
+        match self.store.upsert_resolution_candidate(&candidate).await {
+            Ok(stored) if stored.id == candidate.id => {
                 tracing::info!(
-                    candidate_id = %candidate.id,
-                    entity_a_id = %candidate.entity_a_id,
-                    entity_b_id = %candidate.entity_b_id,
+                    candidate_id = %stored.id,
+                    entity_a_id = %stored.entity_a_id,
+                    entity_b_id = %stored.entity_b_id,
                     namespace = %identifier.namespace,
                     "已寫入 exact_identifier resolution candidate"
                 );
             }
-            Err(storage_core::StorageError::Conflict { message }) => {
+            Ok(stored) => {
                 tracing::info!(
-                    entity_a_id = %candidate.entity_a_id,
-                    entity_b_id = %candidate.entity_b_id,
-                    %message,
-                    "exact_identifier 候選已存在（同一對同一方法），沿用既有列，不中斷抽取"
+                    candidate_id = %stored.id,
+                    entity_a_id = %stored.entity_a_id,
+                    entity_b_id = %stored.entity_b_id,
+                    status = ?stored.status,
+                    "exact_identifier 候選已存在（同一對同一方法），沿用既有列；\
+                     pending 已刷新 evidence，已處理者不動"
                 );
             }
             Err(err) => {

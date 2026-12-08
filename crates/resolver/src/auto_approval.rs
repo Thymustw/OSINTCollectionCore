@@ -20,7 +20,7 @@ use chrono::Utc;
 use core_events::{
     AiCompleted, AiFailed, AiRequested, EventProducer, EventTopic, to_payload_value,
 };
-use core_model::{AiRun, Entity, EntityId, MergeHistoryId, ResolutionCandidate, ResolutionStatus};
+use core_model::{AiRun, Entity, EntityId, MergeHistoryId, ResolutionCandidate};
 use merge::MergeService;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -57,6 +57,71 @@ pub struct AutoApprovalConfig {
     /// `stix-worker::main.rs` 傳 P3），不走 config：P0 代表「使用者在等的
     /// 互動請求，不該排隊」，這個保證不該被使用者在設定檔裡意外改掉。
     pub priority: ai_gateway::Priority,
+    /// 可以參與自動核准的 method（ADR-018 Q7）。來自
+    /// `[auto_approval] eligible_methods`。**白名單外的候選完全不影響評估**：
+    /// 不參與取最高分、不出現在稽核的分數清單裡；merge 仍會把這一對所有
+    /// pending 候選一起結案（那是 merge 的語意，不是自動核准的判斷依據）。
+    /// 組裝前用 [`vet_eligible_methods`] 檢查。
+    pub eligible_methods: Vec<String>,
+}
+
+/// 檢查 `eligible_methods` 設定，回傳「能不能照這份白名單啟用自動核准」。
+///
+/// * 任一名稱不在 [`core_model::RESOLUTION_METHODS`] → `error!` 並回 `false`，
+///   組裝端應**強制停用**自動核准（比照門檻不自洽的既有處理）。選「拒絕」而不是
+///   「warn 後照用」：拼錯的名字會讓該 method 靜默失去自動核准資格，
+///   跑起來不報錯、只是永遠不 merge，最難發現。
+/// * 含 ADR-018 多段方法（[`core_model::MULTI_STAGE_RESOLUTION_METHODS`]）→ `warn!`，
+///   仍回 `true`：owner 裁決 Q7 允許做成開關，但開了就是讓 AI 段可觸發自動 merge，
+///   與 CLAUDE.md §5 衝突，必須在 log 留痕。
+/// * 空清單 → `warn!`，回 `true`（等同自動核准永遠不觸發）。
+pub fn vet_eligible_methods(methods: &[String], component: &str) -> bool {
+    let check = inspect_eligible_methods(methods);
+    if !check.unknown.is_empty() {
+        error!(
+            component,
+            unknown = ?check.unknown,
+            "[auto_approval] eligible_methods 含未知的 method 名稱（不在 RESOLUTION_METHODS）。\
+             已強制停用自動核准，所有候選維持 Pending；請修正拼字"
+        );
+        return false;
+    }
+    if !check.multi_stage.is_empty() {
+        warn!(
+            component,
+            methods = ?check.multi_stage,
+            "[auto_approval] eligible_methods 含 ADR-018 多段方法：這讓名單／外部 decision／\
+             本機 LLM 的結果可以觸發自動 merge，與 CLAUDE.md §5「AI 輸出不能直接推翻身分判定」\
+             衝突（見 ADR-018 Q7、ADR-012）。確認這是 owner 明確同意的設定"
+        );
+    }
+    if methods.is_empty() {
+        warn!(
+            component,
+            "[auto_approval] eligible_methods 是空清單：自動核准永遠不會觸發"
+        );
+    }
+    true
+}
+
+/// [`vet_eligible_methods`] 的純函式部分，方便測試。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EligibleMethodsCheck {
+    pub unknown: Vec<String>,
+    pub multi_stage: Vec<String>,
+}
+
+#[must_use]
+pub fn inspect_eligible_methods(methods: &[String]) -> EligibleMethodsCheck {
+    let mut out = EligibleMethodsCheck::default();
+    for m in methods {
+        if !core_model::RESOLUTION_METHODS.contains(&m.as_str()) {
+            out.unknown.push(m.clone());
+        } else if core_model::MULTI_STAGE_RESOLUTION_METHODS.contains(&m.as_str()) {
+            out.multi_stage.push(m.clone());
+        }
+    }
+    out
 }
 
 /// 單一一對 Entity 的自動核准評估結果。**沒有 `Result` 包裝**——
@@ -154,7 +219,21 @@ where
             };
         }
 
-        // 3. 取分數最高的一筆當代表。用 `total_cmp` 而不是 `partial_cmp().unwrap()`：
+        // 3. 只留白名單內的 method（ADR-018 Q7）。白名單外的候選完全不參與：
+        //    不能因為它分數高而觸發，也不會出現在稽核的分數清單裡。
+        let eligible: Vec<ResolutionCandidate> = candidates
+            .iter()
+            .filter(|c| self.config.eligible_methods.iter().any(|m| m == &c.method))
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            return AutoApprovalOutcome::Pending {
+                reason: "沒有 eligible_methods 白名單內的候選".into(),
+            };
+        }
+        let candidates = eligible.as_slice();
+
+        // 4. 取分數最高的一筆當代表。用 `total_cmp` 而不是 `partial_cmp().unwrap()`：
         //    分數理論上不會是 NaN，但會 panic 的寫法是隱患。
         let best = candidates
             .iter()
@@ -210,7 +289,7 @@ where
         if best.score >= self.config.auto_confirm_score {
             let audit = self.build_audit(source, "high_confidence", best, candidates, None);
             return self
-                .commit_auto_merge(survivor_id, merged_id, source, best, audit, candidates)
+                .commit_auto_merge(survivor_id, merged_id, source, best, audit)
                 .await;
         }
 
@@ -277,7 +356,7 @@ where
                         "latency_ms": latency_ms,
                     });
                     let audit = self.build_audit(source, "llm_review", best, candidates, Some(llm));
-                    self.commit_auto_merge(survivor_id, merged_id, source, best, audit, candidates)
+                    self.commit_auto_merge(survivor_id, merged_id, source, best, audit)
                         .await
                 }
                 Some(false) => {
@@ -470,7 +549,6 @@ where
         source: &str,
         best: &ResolutionCandidate,
         audit: Value,
-        candidates: &[ResolutionCandidate],
     ) -> AutoApprovalOutcome {
         let reason = format!(
             "自動核准（{source}）：method={} score={}",
@@ -483,10 +561,9 @@ where
             .await
         {
             Ok(history) => {
-                // 9. merge 已 commit。同一對可能有多個 method 各一筆，全部標 AutoConfirmed。
-                //    這一步失敗只記 error（見 ADR-012：狀態沒同步是可事後修復的不一致），
-                //    仍然回 Merged。
-                self.mark_candidates_auto_confirmed(candidates).await;
+                // merge 已 commit。這一對所有 pending 候選（不論 method、不論在不在
+                // 白名單）已在 merge 的同一筆交易裡標成 AutoConfirmed（ADR-018 M-a，
+                // 見 merge::MergeService）——不再像以前一樣交易外逐筆補寫。
                 AutoApprovalOutcome::Merged {
                     merge_history_id: history.id,
                 }
@@ -500,36 +577,6 @@ where
                 );
                 AutoApprovalOutcome::Pending {
                     reason: format!("merge 失敗：{err}"),
-                }
-            }
-        }
-    }
-
-    async fn mark_candidates_auto_confirmed(&self, candidates: &[ResolutionCandidate]) {
-        let reviewed_at = Utc::now();
-        for candidate in candidates {
-            match self
-                .store
-                .update_resolution_candidate_status(
-                    candidate.id,
-                    ResolutionStatus::AutoConfirmed,
-                    reviewed_at,
-                )
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    error!(
-                        candidate_id = %candidate.id,
-                        "自動核准後更新 candidate 狀態找不到該列（merge 已 commit，可事後修復）"
-                    );
-                }
-                Err(err) => {
-                    error!(
-                        error = %err,
-                        candidate_id = %candidate.id,
-                        "自動核准後更新 candidate 狀態失敗（merge 已 commit，可事後修復）"
-                    );
                 }
             }
         }
@@ -910,7 +957,7 @@ mod tests {
 
     use ai_gateway::MockLlmProvider;
     use chrono::{TimeZone, Utc};
-    use core_model::{Entity, EntityType, ResolutionCandidate};
+    use core_model::{Entity, EntityType, ResolutionCandidate, ResolutionStatus};
     use serde_json::json;
     use storage_core::conformance::find_workspace_root;
     use storage_core::{EventOutboxStore, RelationalStore};
@@ -962,7 +1009,16 @@ mod tests {
             llm_max_tokens: 256,
             enable_reasoning: false,
             priority: ai_gateway::Priority::P0,
+            eligible_methods: default_eligible(),
         }
+    }
+
+    /// 與 `core_config` 的預設白名單同一份內容（SPEC §6 十種）。
+    fn default_eligible() -> Vec<String> {
+        core_model::RESOLUTION_METHODS[..10]
+            .iter()
+            .map(|m| (*m).to_string())
+            .collect()
     }
 
     struct Harness {
@@ -1486,6 +1542,164 @@ mod tests {
         assert_eq!(got_alias.status, ResolutionStatus::AutoConfirmed);
         assert!(got_id.reviewed_at.is_some());
         assert!(got_alias.reviewed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn non_eligible_high_score_candidate_stays_pending() {
+        // ADR-018 Q7：白名單外的方法即使 0.99 分也不能觸發自動 merge。
+        let h = open_harness().await;
+        let survivor = entity("wl-surv", EntityType::Organization);
+        let merged = entity("wl-merged", EntityType::Organization);
+        h.store.put_entity(&survivor).await.unwrap();
+        h.store.put_entity(&merged).await.unwrap();
+        let llm = MockLlmProvider::always_same_entity(true);
+        let eval = evaluator(h.store.clone(), llm.clone(), enabled_config());
+        for method in core_model::MULTI_STAGE_RESOLUTION_METHODS {
+            let cands = vec![candidate(survivor.id, merged.id, method, 0.99)];
+            let outcome = eval
+                .evaluate_pair(survivor.id, merged.id, &cands, "resolver")
+                .await;
+            assert!(
+                matches!(outcome, AutoApprovalOutcome::Pending { .. }),
+                "{method} 不在預設白名單，應 Pending，得到 {outcome:?}"
+            );
+        }
+        assert_eq!(llm.call_count(), 0);
+        let still = h.store.get_entity(merged.id).await.unwrap().unwrap();
+        assert!(still.merged_into.is_none());
+    }
+
+    #[tokio::test]
+    async fn non_eligible_candidate_does_not_raise_best_score() {
+        // 白名單外的高分候選不能把同一對的代表分數拉高：白名單內只有 0.40，
+        // 應走「低於 llm_review_score」路徑，reason 帶 0.4。
+        let h = open_harness().await;
+        let survivor_id = Uuid::now_v7();
+        let merged_id = Uuid::now_v7();
+        let llm = MockLlmProvider::always_same_entity(true);
+        let eval = evaluator(h.store.clone(), llm.clone(), enabled_config());
+        let cands = vec![
+            candidate(survivor_id, merged_id, "normalized_name", 0.40),
+            candidate(
+                survivor_id,
+                merged_id,
+                core_model::METHOD_EXTERNAL_DECISION,
+                0.99,
+            ),
+        ];
+        match eval
+            .evaluate_pair(survivor_id, merged_id, &cands, "resolver")
+            .await
+        {
+            AutoApprovalOutcome::Pending { reason } => {
+                assert!(
+                    reason.contains("0.4"),
+                    "代表分數應是白名單內的 0.4：{reason}"
+                );
+            }
+            other => panic!("預期 Pending，得到 {other:?}"),
+        }
+        assert_eq!(llm.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn eligible_when_whitelisted_behaves_as_before() {
+        // 開關打開（把 external_decision 加進白名單）就照原行為高信心 merge。
+        let h = open_harness().await;
+        let survivor = entity("wl2-surv", EntityType::Organization);
+        let merged = entity("wl2-merged", EntityType::Organization);
+        h.store.put_entity(&survivor).await.unwrap();
+        h.store.put_entity(&merged).await.unwrap();
+        let cand = candidate(
+            survivor.id,
+            merged.id,
+            core_model::METHOD_EXTERNAL_DECISION,
+            0.99,
+        );
+        h.store.put_resolution_candidate(&cand).await.unwrap();
+        let mut config = enabled_config();
+        config
+            .eligible_methods
+            .push(core_model::METHOD_EXTERNAL_DECISION.into());
+        let eval = evaluator(
+            h.store.clone(),
+            MockLlmProvider::always_same_entity(true),
+            config,
+        );
+        let outcome = eval
+            .evaluate_pair(survivor.id, merged.id, &[cand], "resolver")
+            .await;
+        assert!(
+            matches!(outcome, AutoApprovalOutcome::Merged { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_merge_also_closes_non_eligible_pending_of_same_pair() {
+        // merge 在交易內把這一對所有 pending 結案（不論白名單）——merge 後兩端已是
+        // 同一實體，留著 pending 只會在待審佇列裡變成無法處理的殘骸。
+        let h = open_harness().await;
+        let survivor = entity("wl3-surv", EntityType::Organization);
+        let merged = entity("wl3-merged", EntityType::Organization);
+        h.store.put_entity(&survivor).await.unwrap();
+        h.store.put_entity(&merged).await.unwrap();
+        let cand_id = candidate(survivor.id, merged.id, "exact_identifier", 0.97);
+        let cand_llm = candidate(
+            survivor.id,
+            merged.id,
+            core_model::METHOD_LOCAL_LLM_REVIEW,
+            0.5,
+        );
+        h.store.put_resolution_candidate(&cand_id).await.unwrap();
+        h.store.put_resolution_candidate(&cand_llm).await.unwrap();
+        let eval = evaluator(
+            h.store.clone(),
+            MockLlmProvider::always_same_entity(true),
+            enabled_config(),
+        );
+        let outcome = eval
+            .evaluate_pair(
+                survivor.id,
+                merged.id,
+                &[cand_id.clone(), cand_llm.clone()],
+                "resolver",
+            )
+            .await;
+        let merge_history_id = match outcome {
+            AutoApprovalOutcome::Merged { merge_history_id } => merge_history_id,
+            other => panic!("預期 Merged，得到 {other:?}"),
+        };
+        let got = h
+            .store
+            .get_resolution_candidate(cand_llm.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.status, ResolutionStatus::AutoConfirmed);
+        // 稽核只列白名單內的候選分數。
+        let history = h
+            .store
+            .get_merge_history(merge_history_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let scores = history.auto_approval_audit.unwrap()["all_candidate_scores"].clone();
+        assert_eq!(scores.as_array().unwrap().len(), 1, "{scores}");
+    }
+
+    #[test]
+    fn inspect_eligible_methods_classifies() {
+        let check = inspect_eligible_methods(&[
+            "exact_identifier".into(),
+            "local_llm_review".into(),
+            "exact-identifier".into(),
+        ]);
+        assert_eq!(check.unknown, vec!["exact-identifier".to_string()]);
+        assert_eq!(check.multi_stage, vec!["local_llm_review".to_string()]);
+        assert!(!vet_eligible_methods(&["nope".into()], "test"));
+        assert!(vet_eligible_methods(&["reference_list".into()], "test"));
+        assert!(vet_eligible_methods(&default_eligible(), "test"));
     }
 
     #[tokio::test]

@@ -1016,6 +1016,7 @@ mod tests {
         async fn list_resolution_candidates(
             &self,
             _: Option<ResolutionStatus>,
+            _: Option<&str>,
             _: Option<ResolutionCandidateId>,
             _: u32,
         ) -> Result<Vec<ResolutionCandidate>, StorageError> {
@@ -1037,6 +1038,30 @@ mod tests {
             _: chrono::DateTime<Utc>,
         ) -> Result<bool, StorageError> {
             Self::unsupported("update_resolution_candidate_status")
+        }
+        async fn upsert_resolution_candidate(
+            &self,
+            _: &ResolutionCandidate,
+        ) -> Result<ResolutionCandidate, StorageError> {
+            Self::unsupported("upsert_resolution_candidate")
+        }
+        async fn update_resolution_candidate_status_if(
+            &self,
+            _: ResolutionCandidateId,
+            _: ResolutionStatus,
+            _: ResolutionStatus,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool, StorageError> {
+            Self::unsupported("update_resolution_candidate_status_if")
+        }
+        async fn update_pending_resolution_candidates_for_pair(
+            &self,
+            _: EntityId,
+            _: EntityId,
+            _: ResolutionStatus,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<u64, StorageError> {
+            Self::unsupported("update_pending_resolution_candidates_for_pair")
         }
         async fn put_seed(&self, _: &Seed) -> Result<(), StorageError> {
             Self::unsupported("put_seed")

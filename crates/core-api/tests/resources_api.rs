@@ -45,6 +45,7 @@ fn read_paths() -> Vec<String> {
         format!("/api/v1/entities/{id}"),
         format!("/api/v1/entities/{id}/resolution-candidates"),
         format!("/api/v1/entities/{id}/merge-history"),
+        "/api/v1/resolution-candidates?status=pending".into(),
         "/api/v1/relationships".into(),
         format!("/api/v1/relationships/{id}"),
         "/api/v1/events".into(),
@@ -142,6 +143,16 @@ fn write_requests() -> Vec<(&'static str, String, Value)> {
             "POST",
             format!("/api/v1/merge-history/{id}/undo"),
             json!({}),
+        ),
+        (
+            "POST",
+            format!("/api/v1/resolution-candidates/{id}/approve"),
+            json!({"survivor_id": id}),
+        ),
+        (
+            "POST",
+            format!("/api/v1/resolution-candidates/{id}/reject"),
+            json!({"reason": "rbac"}),
         ),
         ("POST", "/api/v1/graph/rebuild".into(), json!({})),
         (

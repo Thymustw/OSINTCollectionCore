@@ -5,12 +5,25 @@ use serde_json::Value;
 use crate::enums::ResolutionStatus;
 use crate::ids::{EntityId, ResolutionCandidateId};
 
-/// SPEC_V0.2 §6 列出的 resolution method 名稱。
+/// ADR-018 第 1 段：本機名單（reference list）命中。
+pub const METHOD_REFERENCE_LIST: &str = "reference_list";
+/// ADR-018 第 2 段：外部 Decisions API 判定。
+pub const METHOD_EXTERNAL_DECISION: &str = "external_decision";
+/// ADR-018 第 3 段：本機 LLM 複核。
+pub const METHOD_LOCAL_LLM_REVIEW: &str = "local_llm_review";
+
+/// SPEC_V0.2 §6 列出的 resolution method 名稱，加上 ADR-018 的三種多段方法。
 ///
 /// 這是**參考清單，不是白名單**：§6 的原文是「至少」，之後新增方法不需要改這裡，
-/// 資料庫欄位也仍然是自由字串。放在這裡只是讓十個名字有一個統一拼法的來源，
+/// 資料庫欄位也仍然是自由字串。放在這裡只是讓名字有一個統一拼法的來源，
 /// 避免 `account_handle` 與 `account-handle` 在不同 crate 裡各寫一種。
-pub const RESOLUTION_METHODS: [&str; 10] = [
+///
+/// 前十個是 SPEC §6 的原始方法，**索引位置被各 resolver 模組引用**（例如
+/// `RESOLUTION_METHODS[0]` = `exact_identifier`），新增方法只能往後加。
+///
+/// 「能不能參與 ADR-012 自動核准」是另一份清單：`[auto_approval] eligible_methods`
+/// （ADR-018 Q7）。ADR-018 三種方法見 [`MULTI_STAGE_RESOLUTION_METHODS`]。
+pub const RESOLUTION_METHODS: [&str; 13] = [
     "exact_identifier",
     "normalized_name",
     "alias",
@@ -21,7 +34,47 @@ pub const RESOLUTION_METHODS: [&str; 10] = [
     "external_id",
     "semantic_similarity",
     "graph_context",
+    METHOD_REFERENCE_LIST,
+    METHOD_EXTERNAL_DECISION,
+    METHOD_LOCAL_LLM_REVIEW,
 ];
+
+/// ADR-018 的多段篩選方法（名單、外部 decision、本機 LLM）。
+///
+/// owner 裁決 Q7：這三種**預設不參與自動核准**。設定把任一個加進
+/// `[auto_approval] eligible_methods` 時，組裝端要記 warn——那等於讓 AI 段
+/// 可以觸發自動 merge，與 CLAUDE.md §5 衝突。
+pub const MULTI_STAGE_RESOLUTION_METHODS: [&str; 3] = [
+    METHOD_REFERENCE_LIST,
+    METHOD_EXTERNAL_DECISION,
+    METHOD_LOCAL_LLM_REVIEW,
+];
+
+/// 人工審核一筆候選的決定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDecision {
+    Approve,
+    Reject,
+}
+
+/// 人工審核的狀態轉移規則（純函式）。
+///
+/// 只有 `Pending` 能被審：`Approve` → `Confirmed`、`Reject` → `Rejected`。
+/// 其他狀態一律拒絕，`Err` 帶目前狀態，讓呼叫端回 409 並說明。
+///
+/// 為什麼已處理的不能再改：`Confirmed`／`AutoConfirmed` 背後已經有一次 merge，
+/// 要反悔應該走 undo merge；`Rejected` 是人的結論，重新打開會讓稽核看不出
+/// 「誰在什麼時候推翻了誰」。
+pub fn review_transition(
+    current: ResolutionStatus,
+    decision: ReviewDecision,
+) -> Result<ResolutionStatus, ResolutionStatus> {
+    match (current, decision) {
+        (ResolutionStatus::Pending, ReviewDecision::Approve) => Ok(ResolutionStatus::Confirmed),
+        (ResolutionStatus::Pending, ReviewDecision::Reject) => Ok(ResolutionStatus::Rejected),
+        (other, _) => Err(other),
+    }
+}
 
 /// Entity 合併候選（SPEC_V0.2 §5）。
 ///

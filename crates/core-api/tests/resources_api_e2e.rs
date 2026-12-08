@@ -141,6 +141,7 @@ fn assemble_test_auto_approval(
                 llm_max_tokens: section.llm.max_tokens,
                 enable_reasoning: section.llm.enable_reasoning,
                 priority: ai_gateway::Priority::P0,
+                eligible_methods: section.eligible_methods.clone(),
             },
         )),
         max_auto_merges_per_resolve: section.max_auto_merges_per_resolve,
@@ -3468,4 +3469,341 @@ async fn resolve_leaves_preseeded_candidate_pending_when_auto_approval_disabled(
         "關閉路徑的稽核 auto_merged_pairs 應為 0：{}",
         entry.metadata
     );
+}
+
+// ---------------------------------------------------------------- ADR-018 M-a
+
+/// 寫一對同 type 的 Entity 與一筆 pending 候選（`alias`），回 (a, b, candidate)。
+async fn seed_review_pair(stack: &Stack, tag: &str) -> (Entity, Entity, ResolutionCandidate) {
+    let run = Uuid::now_v7().simple().to_string();
+    let a = new_entity(
+        EntityType::Organization,
+        &format!("{tag}-a-{run}"),
+        &format!("{tag}-a-{run}"),
+    );
+    let b = new_entity(
+        EntityType::Organization,
+        &format!("{tag}-b-{run}"),
+        &format!("{tag}-b-{run}"),
+    );
+    stack.pg.put_entity(&a).await.expect("seed a");
+    stack.pg.put_entity(&b).await.expect("seed b");
+    let (entity_a_id, entity_b_id) = ResolutionCandidate::ordered_pair(a.id, b.id);
+    let candidate = ResolutionCandidate {
+        id: Uuid::now_v7(),
+        entity_a_id,
+        entity_b_id,
+        score: 0.55,
+        method: "alias".into(),
+        evidence: json!({"e2e": tag}),
+        status: core_model::ResolutionStatus::Pending,
+        created_at: Utc::now(),
+        reviewed_at: None,
+    };
+    stack
+        .pg
+        .upsert_resolution_candidate(&candidate)
+        .await
+        .expect("seed candidate");
+    (a, b, candidate)
+}
+
+/// 全域待審佇列：status／method 過濾、viewer 可讀。
+#[tokio::test]
+async fn global_resolution_candidates_filters_by_status_and_method() {
+    let stack = connect_stack().await;
+    let api = build_api(&stack, None);
+    let (_, _, candidate) = seed_review_pair(&stack, "queue").await;
+
+    let hit = find_by_cursor(
+        &api.app,
+        &api.viewer,
+        "/api/v1/resolution-candidates?status=pending&method=alias",
+        candidate.id,
+    )
+    .await
+    .expect("pending＋alias 應查得到");
+    assert_eq!(hit["method"], "alias");
+    assert!(
+        find_by_cursor(
+            &api.app,
+            &api.viewer,
+            "/api/v1/resolution-candidates?method=domain",
+            candidate.id,
+        )
+        .await
+        .is_none(),
+        "method=domain 不該回 alias 候選"
+    );
+    assert!(
+        find_by_cursor(
+            &api.app,
+            &api.viewer,
+            "/api/v1/resolution-candidates?status=rejected",
+            candidate.id,
+        )
+        .await
+        .is_none(),
+        "status=rejected 不該回 pending 候選"
+    );
+}
+
+/// reject：Pending → Rejected、寫稽核；再 reject／approve → 409。
+#[tokio::test]
+async fn reject_resolution_candidate_then_conflict() {
+    let stack = connect_stack().await;
+    let api = build_api(&stack, None);
+    let (a, _, candidate) = seed_review_pair(&stack, "reject").await;
+    let uri = format!("/api/v1/resolution-candidates/{}/reject", candidate.id);
+
+    // viewer 不行。
+    let (status, _, _) = send(
+        &api.app,
+        with_peer(json_request("POST", &uri, &api.viewer, &json!({}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            &uri,
+            &api.operator,
+            &json!({"reason": "不同組織，只是同名"}),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "rejected");
+    assert!(body["reviewed_at"].is_string());
+
+    let entry = api
+        .audit
+        .entries()
+        .into_iter()
+        .find(|e| {
+            e.action == core_api::AUDIT_RESOLUTION_CANDIDATE_REJECT
+                && e.resource_id == Some(candidate.id.to_string())
+                && e.outcome == "success"
+        })
+        .expect("reject 成功稽核");
+    assert_eq!(entry.metadata["reason"], "不同組織，只是同名");
+
+    // 已 Rejected：再 reject → 409、approve → 409。
+    let (status, _, _) = send(
+        &api.app,
+        with_peer(json_request("POST", &uri, &api.operator, &json!({}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            &format!("/api/v1/resolution-candidates/{}/approve", candidate.id),
+            &api.operator,
+            &json!({"survivor_id": a.id}),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 重跑寫入（upsert）不能把 Rejected 打回 Pending。
+    let rerun = ResolutionCandidate {
+        id: Uuid::now_v7(),
+        score: 0.99,
+        ..candidate.clone()
+    };
+    let stored = stack
+        .pg
+        .upsert_resolution_candidate(&rerun)
+        .await
+        .expect("rerun");
+    assert_eq!(stored.id, candidate.id);
+    assert_eq!(stored.status, core_model::ResolutionStatus::Rejected);
+    assert_eq!(stored.score, 0.55);
+
+    // 不存在 → 404。
+    let (status, _, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            &format!("/api/v1/resolution-candidates/{}/reject", Uuid::now_v7()),
+            &api.operator,
+            &json!({}),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// approve：執行 merge＋候選 Confirmed＋同一對其他 method 的 pending 一起結案。
+#[tokio::test]
+async fn approve_resolution_candidate_merges_and_confirms() {
+    let stack = connect_stack().await;
+    let api = build_api(&stack, None);
+    let (a, b, candidate) = seed_review_pair(&stack, "approve").await;
+    // 同一對另一個 method 的 pending。
+    let sibling = ResolutionCandidate {
+        id: Uuid::now_v7(),
+        method: "domain".into(),
+        ..candidate.clone()
+    };
+    stack
+        .pg
+        .upsert_resolution_candidate(&sibling)
+        .await
+        .expect("sibling");
+    let uri = format!("/api/v1/resolution-candidates/{}/approve", candidate.id);
+
+    // survivor 不是任一端 → 400，候選維持 Pending。
+    let (status, _, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            &uri,
+            &api.operator,
+            &json!({"survivor_id": Uuid::now_v7()}),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, body, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            &uri,
+            &api.operator,
+            &json!({"survivor_id": b.id, "reason": "官方網域相同"}),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["candidate"]["status"], "confirmed");
+    assert_eq!(body["merge_history"]["survivor_id"], b.id.to_string());
+    assert_eq!(body["merge_history"]["merged_id"], a.id.to_string());
+    assert_eq!(body["merge_history"]["operator"], "e2e-operator");
+    assert_eq!(body["merge_history"]["reason"], "官方網域相同");
+
+    let loser = stack.pg.get_entity(a.id).await.unwrap().unwrap();
+    assert_eq!(loser.merged_into, Some(b.id));
+    let sib = stack
+        .pg
+        .get_resolution_candidate(sibling.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sib.status, core_model::ResolutionStatus::Confirmed);
+
+    assert!(api.audit.entries().into_iter().any(|e| {
+        e.action == core_api::AUDIT_RESOLUTION_CANDIDATE_APPROVE
+            && e.resource_id == Some(candidate.id.to_string())
+            && e.outcome == "success"
+    }));
+
+    // 再 approve → 409。
+    let (status, _, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            &uri,
+            &api.operator,
+            &json!({"survivor_id": b.id}),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+/// approve 時 merge 失敗（跨 type）→ 400，候選維持 Pending、沒有 merge。
+#[tokio::test]
+async fn approve_resolution_candidate_merge_failure_keeps_pending() {
+    let stack = connect_stack().await;
+    let api = build_api(&stack, None);
+    let run = Uuid::now_v7().simple().to_string();
+    let person = new_entity(
+        EntityType::Person,
+        &format!("xt-p-{run}"),
+        &format!("xt-p-{run}"),
+    );
+    let org = new_entity(
+        EntityType::Organization,
+        &format!("xt-o-{run}"),
+        &format!("xt-o-{run}"),
+    );
+    stack.pg.put_entity(&person).await.unwrap();
+    stack.pg.put_entity(&org).await.unwrap();
+    let (entity_a_id, entity_b_id) = ResolutionCandidate::ordered_pair(person.id, org.id);
+    let candidate = ResolutionCandidate {
+        id: Uuid::now_v7(),
+        entity_a_id,
+        entity_b_id,
+        score: 0.4,
+        method: "normalized_name".into(),
+        evidence: json!({}),
+        status: core_model::ResolutionStatus::Pending,
+        created_at: Utc::now(),
+        reviewed_at: None,
+    };
+    stack
+        .pg
+        .upsert_resolution_candidate(&candidate)
+        .await
+        .unwrap();
+    let (status, body, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            &format!("/api/v1/resolution-candidates/{}/approve", candidate.id),
+            &api.operator,
+            &json!({"survivor_id": person.id}),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let still = stack
+        .pg
+        .get_resolution_candidate(candidate.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.status, core_model::ResolutionStatus::Pending);
+    assert!(
+        stack
+            .pg
+            .get_entity(org.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .merged_into
+            .is_none()
+    );
+}
+
+/// 手動 merge（POST /entities/merge）同步把這一對的 pending 候選設 Confirmed。
+#[tokio::test]
+async fn manual_merge_endpoint_confirms_pair_candidates() {
+    let stack = connect_stack().await;
+    let api = build_api(&stack, None);
+    let (a, b, candidate) = seed_review_pair(&stack, "manual").await;
+    let (status, body, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            "/api/v1/entities/merge",
+            &api.operator,
+            &json!({"survivor_id": a.id, "merged_id": b.id, "reason": "e2e"}),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let got = stack
+        .pg
+        .get_resolution_candidate(candidate.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.status, core_model::ResolutionStatus::Confirmed);
 }

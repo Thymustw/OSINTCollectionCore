@@ -109,6 +109,14 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/merge-history/{id}/undo",
             post(resources::merge::undo_merge),
         )
+        .route(
+            "/api/v1/resolution-candidates/{id}/approve",
+            post(resources::merge::approve_resolution_candidate),
+        )
+        .route(
+            "/api/v1/resolution-candidates/{id}/reject",
+            post(resources::merge::reject_resolution_candidate),
+        )
         .route("/api/v1/graph/rebuild", post(resources::graph::rebuild))
         .route("/api/v1/export/stix", post(resources::stix::export_stix))
         .route("/api/v1/seeds", post(resources::discovery::create_seed))
@@ -188,6 +196,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/entities/{id}/merge-history",
             get(resources::merge::list_merge_history),
+        )
+        .route(
+            "/api/v1/resolution-candidates",
+            get(resources::merge::list_all_resolution_candidates),
         )
         .route(
             "/api/v1/entities/{id}/timeline",

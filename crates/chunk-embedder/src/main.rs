@@ -13,8 +13,10 @@ use chunk_embedder::{
     ChunkEmbedder, ChunkEmbedderError, EmbedderConfig, InferenceClient, schema, serve_health,
 };
 use core_config::{AppConfig, ChunkEmbedderSection};
-use core_events::{EventConsumer, EventTopic};
-use core_model::FailedEvent;
+use core_events::{
+    EventConsumer, EventTopic, RetryBackoff, RetryOutcome, RetryReport, event_subject,
+    failed_event_for, retry_in_place,
+};
 use core_observability::{MetricsRegistry, init_tracing};
 use storage_core::RelationalStore;
 use storage_core::conformance::{
@@ -25,6 +27,10 @@ use storage_postgres::PostgresCanonicalStore;
 
 const LAG_PROBE_EVERY: u64 = 10;
 const LAG_TIMEOUT: Duration = Duration::from_secs(2);
+/// 重試次數 counter。推論的內層退避（`infer_with_backoff`）與整份文件的外層原地重試共用。
+const METRIC_RETRIES: &str = "osint_chunk_embed_retries_total";
+/// 外層原地重試的目前連續次數 gauge（0 ＝ 沒有在重試）。推論內層退避不更新它。
+const METRIC_RETRYING: &str = "osint_chunk_embed_retrying";
 
 const USAGE: &str = "用法：
   osint-chunk-embedder                   常駐消費 document.chunked
@@ -108,6 +114,8 @@ async fn run(rebuild: bool, drop: bool) -> Result<(), String> {
     let cfg = AppConfig::load().map_err(|err| err.to_string())?;
     let section = cfg.chunk_embedder.clone();
     let embedder_cfg = embedder_config(&section)?;
+    let backoff = RetryBackoff::from_millis(section.backoff_initial_ms, section.backoff_max_ms)
+        .map_err(|err| format!("[chunk_embedder] 退避設定不合法：{err}"))?;
 
     let dsn = cfg
         .storage
@@ -224,32 +232,40 @@ async fn run(rebuild: bool, drop: bool) -> Result<(), String> {
             result = consumer.next_envelope(Duration::from_secs(30)) => {
                 match result {
                     Ok(envelope) => {
-                        match service.handle_payload(&envelope.payload, &stop).await {
-                            Ok(outcome) => tracing::debug!(document_id = %outcome.document_id(), ?outcome, "段落向量處理完畢"),
+                        // 推論暫時性失敗在 handle_payload 內層退避（只重試那一批推論）；
+                        // 其他暫時性錯誤（PG／OpenSearch）回到這裡，整份文件原地重試（KNOWN_GAPS §32）。
+                        let subject = event_subject(&consumer, &envelope);
+                        let report = RetryReport {
+                            metrics: &metrics,
+                            retries_metric: METRIC_RETRIES,
+                            retrying_metric: METRIC_RETRYING,
+                            subject: &subject,
+                        };
+                        let outcome = retry_in_place(
+                            &stop,
+                            backoff,
+                            &report,
+                            || service.handle_payload(&envelope.payload, &stop),
+                            ChunkEmbedderError::classify,
+                        )
+                        .await;
+                        match outcome {
+                            RetryOutcome::Done { value: outcome, .. } => tracing::debug!(document_id = %outcome.document_id(), ?outcome, "段落向量處理完畢"),
                             // 停止訊號打斷了退避：**不提交** offset，下次啟動重送這則。
-                            Err(ChunkEmbedderError::Stopped) => {
+                            RetryOutcome::Stopped { .. } => {
                                 tracing::info!(event_id = %envelope.id, "停止時這則未完成，不提交 offset");
                                 break;
                             }
-                            Err(err) => {
-                                tracing::error!(error = %err, event_id = %envelope.id, "段落向量失敗，記 failed_event 後提交 offset");
-                                if let Some((topic, partition, offset)) = consumer.last_coordinates() {
-                                    let failed = FailedEvent {
-                                        id: uuid::Uuid::now_v7(),
-                                        topic,
-                                        partition,
-                                        offset,
-                                        consumer_group: section.consumer_group.clone(),
-                                        failure_reason: err.to_string(),
-                                        attempt_count: 1,
-                                        envelope: serde_json::to_value(&envelope).unwrap_or(serde_json::json!({})),
-                                        first_seen: chrono::Utc::now(),
-                                        last_seen: chrono::Utc::now(),
-                                        replayed_at: None,
-                                    };
-                                    if let Err(store_err) = store.put_failed_event(&failed).await {
-                                        tracing::warn!(error = %store_err, "寫入 failed_events 失敗，事件仍會照常提交 offset");
+                            RetryOutcome::Permanent { error, attempts } => {
+                                service.record_permanent_failure();
+                                tracing::error!(error = %error, event_id = %envelope.id, "段落向量永久性失敗（重送一樣壞），記 failed_event 後提交 offset");
+                                match failed_event_for(&consumer, &section.consumer_group, &envelope, error.to_string(), attempts) {
+                                    Some(failed) => {
+                                        if let Err(store_err) = store.put_failed_event(&failed).await {
+                                            tracing::warn!(error = %store_err, "寫入 failed_events 失敗，事件仍會照常提交 offset");
+                                        }
                                     }
+                                    None => tracing::warn!(event_id = %envelope.id, "取不到 offset 座標，這則毒訊息不會寫進 failed_events"),
                                 }
                             }
                         }

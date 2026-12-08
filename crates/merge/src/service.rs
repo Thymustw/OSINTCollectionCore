@@ -7,6 +7,7 @@ use core_events::{EventProducer, EventTopic};
 use core_model::{
     AbsorberSnapshot, Entity, EntityId, MergeHistory, MergeHistoryId, MergedRelationship,
     Relationship, RelationshipEvidence, RelationshipType, RepointedReference,
+    ResolutionCandidateId, ResolutionStatus,
 };
 use serde_json::json;
 use storage_core::{RelationalStore, TransactionalStore};
@@ -90,15 +91,42 @@ impl<S: TransactionalStore> MergeService<S> {
         operator: String,
         audit: Option<serde_json::Value>,
     ) -> Result<MergeHistory, MergeError> {
+        let (survivor, merged) = self.precheck(survivor_id, merged_id).await?;
+        self.merge_checked(survivor, merged, reason, operator, audit, None)
+            .await
+    }
+
+    /// 人工核准一筆 resolution candidate：在**同一筆交易**裡 CAS 這筆候選
+    /// `Pending → Confirmed` 並執行 merge（ADR-018 M-a，`POST /resolution-candidates/{id}/approve`）。
+    ///
+    /// CAS 失敗（候選已被別人處理、或不存在）回 [`MergeError::CandidateNotPending`]，
+    /// 整筆回滾——不會出現「候選被駁回了、merge 卻做了」。merge 本身失敗時候選維持 Pending。
+    /// 呼叫端負責確認 `(survivor_id, merged_id)` 就是這筆候選的那一對。
+    pub async fn execute_merge_for_candidate(
+        &self,
+        candidate_id: ResolutionCandidateId,
+        survivor_id: EntityId,
+        merged_id: EntityId,
+        reason: String,
+        operator: String,
+    ) -> Result<MergeHistory, MergeError> {
+        let (survivor, merged) = self.precheck(survivor_id, merged_id).await?;
+        self.merge_checked(survivor, merged, reason, operator, None, Some(candidate_id))
+            .await
+    }
+
+    async fn precheck(
+        &self,
+        survivor_id: EntityId,
+        merged_id: EntityId,
+    ) -> Result<(Entity, Entity), MergeError> {
         if survivor_id == merged_id {
             return Err(MergeError::SelfMerge {
                 entity_id: survivor_id,
             });
         }
-
         let survivor = self.require_entity(survivor_id).await?;
         let merged = self.require_entity(merged_id).await?;
-
         if survivor.entity_type != merged.entity_type {
             return Err(MergeError::TypeMismatch {
                 survivor_type: survivor.entity_type,
@@ -117,10 +145,33 @@ impl<S: TransactionalStore> MergeService<S> {
                 merged_into: into,
             });
         }
+        Ok((survivor, merged))
+    }
 
+    async fn merge_checked(
+        &self,
+        survivor: Entity,
+        merged: Entity,
+        reason: String,
+        operator: String,
+        audit: Option<serde_json::Value>,
+        confirm_candidate: Option<ResolutionCandidateId>,
+    ) -> Result<MergeHistory, MergeError> {
         let tx = self.store.begin().await?;
         let (history, changes) = {
             let db = tx.store();
+            if let Some(id) = confirm_candidate
+                && !db
+                    .update_resolution_candidate_status_if(
+                        id,
+                        ResolutionStatus::Pending,
+                        ResolutionStatus::Confirmed,
+                        Utc::now(),
+                    )
+                    .await?
+            {
+                return Err(MergeError::CandidateNotPending { id });
+            }
             execute_in_tx(db, survivor, merged, reason, operator, audit).await?
         };
         tx.commit().await?;
@@ -419,6 +470,24 @@ async fn execute_in_tx(
 
     merged.merged_into = Some(survivor_id);
     db.put_entity(&merged).await?;
+
+    // ADR-018 M-a：同一筆交易裡把這一對所有 pending 候選（不論 method）結案。
+    // 人工（audit = None，ADR-012 既有約定）→ Confirmed；自動核准 → AutoConfirmed。
+    // merge 失敗整筆回滾，候選維持 Pending。
+    // loser 與**其他** Entity 之間的 pending 候選刻意不動，理由見 docs/developer/merge.md
+    // 「merge 與 resolution candidate 的同步」。
+    let pair_status = if audit.is_some() {
+        ResolutionStatus::AutoConfirmed
+    } else {
+        ResolutionStatus::Confirmed
+    };
+    db.update_pending_resolution_candidates_for_pair(
+        survivor_id,
+        merged_id,
+        pair_status,
+        Utc::now(),
+    )
+    .await?;
 
     let history = MergeHistory {
         id: Uuid::now_v7(),

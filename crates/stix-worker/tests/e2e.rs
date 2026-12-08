@@ -61,6 +61,7 @@ fn disabled_auto() -> AutoApprovalConfig {
         llm_max_tokens: 16,
         enable_reasoning: false,
         priority: ai_gateway::Priority::P3,
+        eligible_methods: core_config::AutoApprovalSection::default().eligible_methods,
     }
 }
 
@@ -76,6 +77,7 @@ fn alias_auto() -> AutoApprovalConfig {
         llm_max_tokens: 16,
         enable_reasoning: false,
         priority: ai_gateway::Priority::P3,
+        eligible_methods: core_config::AutoApprovalSection::default().eligible_methods,
     }
 }
 

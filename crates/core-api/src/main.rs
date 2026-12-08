@@ -629,7 +629,10 @@ fn assemble_auto_approval(
     pressure: &core_config::AiGatewayPressureSection,
     metrics: MetricsRegistry,
 ) -> AutoApprovalState {
-    let effectively_enabled = section.enabled && section.thresholds_are_sane();
+    // ADR-018 Q7：白名單含未知名稱 → 強制停用；含多段方法 → warn（函式內記 log）。
+    let methods_ok =
+        !section.enabled || resolver::vet_eligible_methods(&section.eligible_methods, "core-api");
+    let effectively_enabled = section.enabled && section.thresholds_are_sane() && methods_ok;
     if section.enabled && !section.thresholds_are_sane() {
         tracing::error!(
             auto_confirm_score = section.auto_confirm_score,
@@ -682,6 +685,7 @@ fn assemble_auto_approval(
         enable_reasoning: section.llm.enable_reasoning,
         // HTTP resolve 路徑：使用者在等，走獨立保留名額、不排隊。
         priority: ai_gateway::Priority::P0,
+        eligible_methods: section.eligible_methods.clone(),
     };
     AutoApprovalState {
         evaluator: Arc::new(resolver::AutoApprovalEvaluator::new(

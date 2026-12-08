@@ -258,11 +258,11 @@ SQLite schema 語意對齊 PostgreSQL，但不共用同一份 SQL（無 JSONB / 
 `find_entity_by_normalized_name`、`list_entity_aliases_by_entity`、
 `find_entity_aliases_by_text`、`list_relationships_by_object`、
 `list_entity_identifiers_by_entity`、`find_entity_identifiers_by_normalized_value`、
-`put_resolution_candidate`，以及 `EmbeddingProvider`／`GraphStore`。
+`upsert_resolution_candidate`，以及 `EmbeddingProvider`／`GraphStore`。
 `entity_identifiers` 的寫入衝突路徑仍由 entity-worker 呼叫
-`find_entity_identifier_owner`／`put_resolution_candidate`。
+`find_entity_identifier_owner`／`upsert_resolution_candidate`。
 `crates/merge` 會在交易裡呼叫 `list_*`／`put_*`／`delete_relationship`／
-`put_merge_history`（見 `docs/developer/merge.md`）。
+`update_pending_resolution_candidates_for_pair`／`put_merge_history`（見 `docs/developer/merge.md`）。
 DLQ 重放仍沒有生產呼叫端。graph-worker（`osint-graph-worker`）是 `GraphStore` 的生產寫入端：訂 `relationship.changed`，只投影 Entity→Entity 的邊；另訂 `cooccurrence.changed` 寫／刪共現邊（M4-3）。
 
 | 方法 | 排序／契約 |
@@ -274,10 +274,13 @@ DLQ 重放仍沒有生產呼叫端。graph-worker（`osint-graph-worker`）是 `
 | `list_entity_identifiers_by_entity(entity_id, limit)` | `id ASC`，`limit` 1..=100 |
 | `find_entity_identifier_owner(namespace, normalized_value)` | 自然鍵反查既有 owner，最多一筆。entity-worker 寫入衝突時用它找既有 owner |
 | `find_entity_identifiers_by_normalized_value(normalized_value, limit)` | **不限 namespace**，`id ASC`，`limit` 1..=100。`check_account_handle` 找「同一個 handle 出現在不同平台」 |
-| `put_resolution_candidate` / `get_resolution_candidate` | 依主鍵 upsert；CHECK `a < b` + UNIQUE `(a, b, method)` |
-| `list_resolution_candidates(status, after, limit)` | `id DESC`，cursor；`status` **在 SQL 裡**過濾，`None` = 不過濾 |
+| `put_resolution_candidate` / `get_resolution_candidate` | 依主鍵 upsert；CHECK `a < b` + UNIQUE `(a, b, method)`。**生產寫入不用這支**（換 id 重寫會撞 UNIQUE），只給 fixture |
+| `upsert_resolution_candidate(c) -> ResolutionCandidate` | 依自然鍵 `(a, b, method)` upsert（ADR-018 M-a），**回傳實際存下來的那一列**。既有列 pending → 只更新 `score`／`evidence`，`id`／`status`／`created_at`／`reviewed_at` 保留；既有列已處理（confirmed／rejected／auto_confirmed）→ 完全不動。PG／SQLite 都是 `ON CONFLICT (a,b,method) DO UPDATE … WHERE status = 'pending' RETURNING *`，零列時再 SELECT 既有列。表上沒有 `updated_at`，不記刷新時間 |
+| `list_resolution_candidates(status, method, after, limit)` | `id DESC`，cursor；`status`／`method`（精確比對）**在 SQL 裡**過濾，`None` = 不過濾。全域待審佇列 `GET /resolution-candidates` 用 |
 | `list_resolution_candidates_by_entity(entity_id, status, after, limit)` | `id DESC`，cursor；`entity_a_id` **或** `entity_b_id` 命中都算；`status` 在 SQL 裡過濾 |
-| `update_resolution_candidate_status(id, status, reviewed_at)` | 更新 `status` 與 `reviewed_at`；回 `true`／`false`（比照 `mark_replayed`）。生產呼叫端是 `resolver::auto_approval`，merge 成功後批次把這對 Entity 的 Pending 候選標為 `AutoConfirmed` |
+| `update_resolution_candidate_status(id, status, reviewed_at)` | 無條件更新 `status` 與 `reviewed_at`；回 `true`／`false`（比照 `mark_replayed`）。ADR-018 M-a 之後沒有生產呼叫端 |
+| `update_resolution_candidate_status_if(id, expected, status, reviewed_at)` | compare-and-set：只有目前 `status == expected` 才改；`false` = 不存在或狀態不符。人工 approve／reject 用它，兩人同時審只有一個成功 |
+| `update_pending_resolution_candidates_for_pair(a, b, status, reviewed_at) -> u64` | 一對 Entity 間所有 **pending** 候選（不論 method）改成 `status`，`a`／`b` 順序不拘（adapter 自己排序）。merge 在交易內呼叫：人工 → confirmed、自動 → auto_confirmed |
 | `put_merge_history` / `get_merge_history` | 依主鍵 upsert；含 `auto_approval_audit`（`NULL` = 人工 merge） |
 | `list_merge_history_by_entity(entity_id, limit)` | `id DESC`；`survivor_id` **或** `merged_id` 命中都算 |
 | `put_failed_event(event) -> FailedEvent` | 自然鍵 `(topic, partition, offset)` upsert，**回傳實際存下來的那一列** |
@@ -292,6 +295,11 @@ DLQ 重放仍沒有生產呼叫端。graph-worker（`osint-graph-worker`）是 `
 - **`put_resolution_candidate` 的兩個約束錯誤型別不同**：CHECK（`a < b`）違反是
   `ConstraintViolation`，UNIQUE `(a, b, method)` 違反是 `Conflict`。
   呼叫端先用 `ResolutionCandidate::ordered_pair` 排序。
+- **`upsert_resolution_candidate` 不能把已處理的候選打回 pending，也不能換 id。**
+  conformance（`assert_resolution_candidate_upsert`）斷言：同一對同一 method 寫兩次 → 一列、
+  score 更新、id／created_at 不變；Rejected 後再寫 → 完全不變；不同 method → 兩列；
+  反向傳入 → `ConstraintViolation`（不自動排序）。2026-12-08 突變驗證：把 PG 改回
+  `ON CONFLICT (id)` 後 conformance 在第二次 upsert 報 Conflict 失敗。
 - **`put_failed_event` 回傳的 `id` 可能不是你傳進去那個。** 自然鍵是座標不是 `id`，
   衝突時 `attempt_count` 由資料庫 +1、`id`／`first_seen` 保留既有列。
   若只回 `()`，呼叫端會拿自己產生的 id 去查而永遠查不到——表面上看起來就只是

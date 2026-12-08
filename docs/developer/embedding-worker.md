@@ -99,7 +99,22 @@ MiniLM 與 e5 空間不相通。
 
 重試耗盡仍 NotFound：**仍提交 offset**。卡住 partition 等 indexer 沒有意義——indexer 可能永遠寫不進去（mapping 不符）。向量 metadata 可能已寫進 Postgres；漏掉的 overlay 靠 `--rebuild` 回填。這與 indexer 永久性 bulk 失敗同一慣例。
 
-真失敗（Postgres／OpenSearch 連不上、非預期 `StorageError`）不 commit。SIGINT 不額外 commit。
+## 失敗處理：暫時性原地重試、永久性寫 failed_events（KNOWN_GAPS §32，2026-12-08）
+
+以前文件寫「真失敗不 commit、讓 broker 重送」。**實測推翻**：`next_envelope` 不會 seek 回去，同一行程內下一則成功的
+`commit_last` 會把 offset 推過失敗那則（事件靜默遺失，只有 errors_total +1）。現在走 `core_events::retry_in_place`：
+
+| 錯誤（`EmbeddingWorkerError::classify()`） | 分類 | 處理 |
+|---|---|---|
+| PostgreSQL／OpenSearch 連不上、逾時、連線池逾時 | 暫時 | 原地重試同一則：`backoff_initial_ms` 起 ×2、封頂 `backoff_max_ms`，不放棄、不讀下一則、不 commit |
+| ml-commons heap 斷路器（429 → `Timeout`）、502／503 | 暫時 | 同上 |
+| 模型未部署（`StorageError::Configuration`） | 暫時 | 同上。**每一則**都會失敗的環境問題，卡住讓人修（`scripts/opensearch-ml-setup*.sh`），不要把整段流量倒進 failed_events |
+| provider 回的筆數不符等 `Configuration`、`StorageError::Unknown` | 暫時 | 不確定時歸暫時性 |
+| payload 缺 `document_id`／`entity_ids` 不是陣列（`MissingField`） | 永久 | 寫 `failed_events` 後提交 |
+| `ConstraintViolation`／`CorruptionSuspected`（含 ml-commons 回應格式不符） | 永久 | 寫 `failed_events` 後提交 |
+
+退避中收到 SIGTERM／SIGINT：這則**不 commit**，行程結束，下次啟動重送。SIGINT 不額外 commit。
+重試是整則重做，冪等依據見上（`put_embedding` 撞 UNIQUE 當成功、overlay 是覆寫）。
 
 ## Bounded concurrency
 
@@ -162,7 +177,9 @@ make rebuild-embeddings-drop
 | `osint_embedding_worker_update_fields_exhausted_total` | 重試耗盡仍 NotFound（仍 commit） |
 | `osint_embedding_worker_conflict_total` | `put_embedding` UNIQUE |
 | `osint_embedding_worker_redis_cache_hit_total` | Stage 5 Redis 暫存命中（沒打 ml-commons） |
-| `osint_embedding_worker_errors_total` | 真正的失敗（不提交 offset） |
+| `osint_embedding_worker_errors_total` | 永久性錯誤（寫 `failed_events` 後提交） |
+| `osint_embedding_worker_retries_total` | 暫時性錯誤的原地重試次數（KNOWN_GAPS §32） |
+| `osint_embedding_worker_retrying` | gauge：目前這一則已連續重試幾次；0 ＝ 沒有在重試 |
 
 設定在 `[embedding_worker]`（`config/default.toml`）：
 
@@ -172,6 +189,8 @@ make rebuild-embeddings-drop
 | `consumer_group` | `osint-embedding-worker` | Kafka group |
 | `entities_index` | `osint-entities` | Entity 向量 index。改名等於換一個空投影，要跑 rebuild |
 | `page_size` | 100 | rebuild 每頁筆數。硬上限，沒有「不限」 |
+| `backoff_initial_ms` | 1000 | 暫時性錯誤原地重試的退避初始值（毫秒）。0 拒絕啟動 |
+| `backoff_max_ms` | 30000 | 退避上限（毫秒）。0 或小於初始值拒絕啟動 |
 
 `batch_size`／`concurrent_inferences` 在 `[embedding]`，不是這裡。
 
@@ -190,7 +209,7 @@ make rebuild-embeddings-drop
 3. **沒有 `embedding.completed` 生產者**（見上）。
 4. **不訂 `embedding.requested`／`job.dispatched`**（見上）。
 5. **`--rebuild` 不刪多餘文件**。Document overlay 不會清掉已不該存在的向量欄位；Entity 幽靈文件要靠 `--drop`。
-6. **沒有 DLQ topic**。真正的失敗不提交 offset、靠 broker 重送；永久性錯誤（payload 缺 `document_id`）目前也走同一條。
+6. **沒有 DLQ topic**。永久性錯誤寫 PostgreSQL `failed_events` 後提交（`/ops/dlq` 重放）；暫時性錯誤原地重試、不放棄。分類誤判會卡住 partition，見 OPERATIONS.md「worker 卡在重試」。
 7. **本服務自己不降速**。consumer lag 寫進 `osint_queue_depth`（只有人寫、沒有人讀）。collector 的跨服務背壓看的是 normalizer lag，不讀這個 gauge。
 8. **Document 同一語言空間只有一個向量**。title 與 body 互蓋，沒有分開存。
 9. **Redis 快取是效能優化，不是正確性路徑。** 沒接上／過期／model 對不上都只是多打推論。key 不含模型名，讀取端必須核對 `EmbeddingVector.model`。

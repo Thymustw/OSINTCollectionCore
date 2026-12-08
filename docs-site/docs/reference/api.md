@@ -128,10 +128,17 @@ collector 排程。沒有 `schedule` 的連接器目前不會被執行（沒有�
 | `GET` | `/api/v1/entities/{id}` | viewer | 取得單一實體（含近期出處摘要） |
 | `GET` | `/api/v1/entities/{id}/resolution-candidates` | viewer | 列出可能與此實體相同的候選 |
 | `GET` | `/api/v1/entities/{id}/merge-history` | viewer | 列出此實體的合併歷史 |
-| `POST` | `/api/v1/entities/{id}/resolve` | operator | 核准或拒絕一個合併候選 |
-| `POST` | `/api/v1/entities/{id}/resolve/graph-context` | operator | 取得加上圖上下文的合併候選資訊 |
-| `POST` | `/api/v1/entities/merge` | operator | 直接合併兩個實體 |
+| `POST` | `/api/v1/entities/{id}/resolve` | operator | 對此實體重新找合併候選（同一對同一方法重跑會更新待審候選的分數，已審過的不動） |
+| `POST` | `/api/v1/entities/{id}/resolve/graph-context` | operator | 用圖上下文找合併候選 |
+| `POST` | `/api/v1/entities/merge` | operator | 直接合併兩個實體（這一對的待審候選同時設為已確認） |
 | `POST` | `/api/v1/merge-history/{id}/undo` | operator | 撤銷合併 |
+| `GET` | `/api/v1/resolution-candidates` | viewer | 全域待審佇列：`?status=pending`、`?method=` 篩選，cursor 分頁 |
+| `POST` | `/api/v1/resolution-candidates/{id}/approve` | operator | 核准候選＝執行合併。body `{"survivor_id": "…", "reason": "…"}`，`survivor_id` 必須是候選的其中一端；回 `{candidate, merge_history}` |
+| `POST` | `/api/v1/resolution-candidates/{id}/reject` | operator | 駁回候選。body 可省略或 `{"reason": "…"}` |
+
+核准與駁回只對「待審（pending）」候選有效，已處理的回 **409**。核准時合併失敗
+（例如兩端類型不同、其中一端已被合併）候選維持待審。要推翻已確認的合併，用
+`POST /api/v1/merge-history/{id}/undo`；撤銷合併不會把候選改回待審。
 
 ---
 

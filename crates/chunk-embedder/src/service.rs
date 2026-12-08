@@ -13,6 +13,8 @@
 //! 4. 刪掉 index 裡這份文件「現在已經不存在的段落 id」（重切後段數變少）。
 //!
 //! 推論暫時性失敗（503／連線）退避後重試同一批、不放棄；永久性失敗（400）回錯誤。
+//! 其他暫時性錯誤（PostgreSQL／OpenSearch 連不上、bulk 全部 429／5xx）回錯誤，由 main 的
+//! `core_events::retry_in_place` 原地重試整份文件（KNOWN_GAPS §32）。
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -139,11 +141,16 @@ where
         self.metrics.observe_processing_latency_ms(
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
-        if result.is_err() {
-            self.metrics.inc_failed_jobs(1);
-            self.metrics.inc("osint_chunk_embed_failed_total", 1);
-        }
+        // 失敗計數（`osint_chunk_embed_failed_total`、`failed_jobs`）由呼叫端在確定是
+        // **永久性**錯誤時才加：暫時性錯誤會被原地重試（KNOWN_GAPS §32），每次重試都加
+        // 會讓「真的失敗」的計數被 PG／OpenSearch 停機灌爆。見 [`Self::record_permanent_failure`]。
         result
+    }
+
+    /// 一則事件確定永久性失敗（要寫 failed_events）時呼叫，累加失敗計數。
+    pub fn record_permanent_failure(&self) {
+        self.metrics.inc_failed_jobs(1);
+        self.metrics.inc("osint_chunk_embed_failed_total", 1);
     }
 
     pub async fn embed_document(
@@ -202,6 +209,10 @@ where
                     document_id,
                     errors: result.errors,
                     first,
+                    all_retryable: result
+                        .failures
+                        .iter()
+                        .all(storage_core::BulkFailure::is_retryable),
                 });
             }
             written += batch.len();

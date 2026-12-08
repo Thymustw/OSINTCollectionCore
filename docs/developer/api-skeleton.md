@@ -55,6 +55,9 @@ token 管理是 admin only**。角色是嚴格超集（admin ⊃ operator ⊃ vi
 | POST | `/api/v1/entities/{id}/resolve/graph-context` | operator | 200 | graph_context；Neo4j 沒接上回 503，不影響上一條 |
 | POST | `/api/v1/entities/merge` | operator | 200 | body：`survivor_id`／`merged_id`／`reason` |
 | POST | `/api/v1/merge-history/{id}/undo` | operator | 204 | 重複 undo 回 409 |
+| GET | `/api/v1/resolution-candidates` | viewer | 200 | 全域待審佇列（ADR-018 M-a）；cursor 分頁；`?status=`、`?method=`（精確比對） |
+| POST | `/api/v1/resolution-candidates/{id}/approve` | operator | 200／400／404／409 | body：`survivor_id`（必填，候選的任一端）／`reason`（選填）。**執行 merge**＋候選 confirmed，同一筆交易；回 `{candidate, merge_history}`。非 pending → 409；merge 失敗候選維持 pending |
+| POST | `/api/v1/resolution-candidates/{id}/reject` | operator | 200／404／409 | body 可省略或 `{"reason":"…"}`（只進稽核）。pending → rejected（compare-and-set）；非 pending → 409 |
 | GET | `/api/v1/relationships` | viewer | 200 | `?type=` |
 | GET | `/api/v1/relationships/{id}` | viewer | 200 | 含 evidence（SPEC §12） |
 | GET | `/api/v1/events` | viewer | 200 | V0.1 無寫入者，正常是空的 |
@@ -327,9 +330,38 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 回 503，不影響上一條）。完整理由見 `docs/developer/resolver.md`。
 merge 行為見 `docs/developer/merge.md`。
 
+```bash
+# 全域待審佇列（ADR-018 M-a）：所有 pending 候選，可再依 method 過濾
+curl -s "http://127.0.0.1:18080/api/v1/resolution-candidates?status=pending&method=alias&limit=50" \
+  -H "Authorization: Bearer $TOKEN"
+
+# 核准：survivor_id 必須是候選的 entity_a_id 或 entity_b_id；另一端被併進去
+curl -s -X POST http://127.0.0.1:18080/api/v1/resolution-candidates/$CAND_ID/approve \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"survivor_id":"'$SURVIVOR'","reason":"官方網域相同"}'
+
+# 駁回（body 可省略）
+curl -s -X POST http://127.0.0.1:18080/api/v1/resolution-candidates/$CAND_ID/reject \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"reason":"同名不同組織"}'
+```
+
+approve 的設計：approve **就是** merge（`MergeService::execute_merge_for_candidate`），
+merge 參數比照 `POST /entities/merge`——`survivor_id` 由人指定（不自動挑，Entity id 多是
+UUID v5 自然鍵，大小沒有「較早／較可信」的意義）、`operator` = JWT subject、
+`reason` 省略時自動帶「核准 resolution candidate {id}（method、score）」。候選 CAS
+`pending → confirmed` 與 merge 在同一筆交易：被別人搶先處理 → 409 且不 merge；
+merge 失敗（跨 type 400、已被併掉 409、參照過多 500）→ 候選維持 pending。
+merge 會把這一對其他 method 的 pending 候選一起結案成 confirmed（見 `merge.md`）。
+稽核：`resolution_candidate.approve`（metadata 含 survivor／merged／merge_history_id／
+method／score／reason）、`resolution_candidate.reject`（含 reason）。
+
+手動 `POST /entities/merge` 也會在同一筆交易把這一對的 pending 候選設 confirmed。
+
 若 `auto_approval.enabled=true`，`POST /entities/{id}/resolve` 成功後還會評估
 這個 Entity 所有 Pending 候選（含之前由 entity-worker 寫入的 `exact_identifier` 候選），
-高信心的直接自動 merge，中間帶的送 LLM 判斷。稽核 `metadata` 含
+高信心的直接自動 merge，中間帶的送 LLM 判斷（只看 `[auto_approval] eligible_methods`
+白名單內的候選，ADR-018 Q7）。稽核 `metadata` 含
 `auto_merged_pairs` 與 `auto_merged_history_ids`。
 完整說明見 `docs/developer/auto-approval.md`（ADR-012）。
 
@@ -950,6 +982,8 @@ V0.3 Phase 4 補上的**事件**層級失敗紀錄，跟上面 `/ops/dlq` 的**J
 不同（整批不進 index、不提交 offset），刻意不接這個機制。
 （這段寫於三個 consumer 時期；之後加入的 `osint-chunk-worker`、`osint-chunk-embedder` 也會在單則失敗時寫 `failed_events`，
 見 `chunk-worker.md`、`chunk-embedder.md`。其他 worker 未逐一重新核對。）
+2026-12-08（KNOWN_GAPS §32）：graph-worker、embedding-worker、indexer、chunk-embedder 的**永久性**錯誤也寫 `failed_events`；
+暫時性錯誤改為原地重試、不寫。indexer 的「整批不提交 offset」實際上會被下一批 commit 越過，已改為原地重試整批。
 
 > ⚠️ **重放靠 `envelope` 欄位，不是回頭去 broker 撈**——撈不撈得到取決於
 > retention，而 retention 正是這個機制要避開的坑。重放沒有保留原

@@ -113,7 +113,11 @@ async fn run() -> Result<(), String> {
     let metrics = MetricsRegistry::new();
 
     let auto_section = &cfg.auto_approval;
-    let effectively_enabled = auto_section.enabled && auto_section.thresholds_are_sane();
+    // ADR-018 Q7：白名單含未知名稱 → 強制停用；含多段方法 → warn（函式內記 log）。
+    let methods_ok = !auto_section.enabled
+        || resolver::vet_eligible_methods(&auto_section.eligible_methods, "stix-worker");
+    let effectively_enabled =
+        auto_section.enabled && auto_section.thresholds_are_sane() && methods_ok;
     if auto_section.enabled && !auto_section.thresholds_are_sane() {
         tracing::error!(
             auto_confirm_score = auto_section.auto_confirm_score,
@@ -151,6 +155,7 @@ async fn run() -> Result<(), String> {
         enable_reasoning: auto_section.llm.enable_reasoning,
         // 背景 enrichment：P3，走 shared 佇列，可被資源壓力擋下。
         priority: ai_gateway::Priority::P3,
+        eligible_methods: auto_section.eligible_methods.clone(),
     };
 
     let service = StixWorker::new(
