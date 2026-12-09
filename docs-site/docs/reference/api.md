@@ -85,9 +85,12 @@ Authorization: Bearer <token>
 
 | 方法 | 路徑 | 角色 | 說明 |
 |---|---|---|---|
-| `GET` | `/api/v1/reference-lists` | viewer | 列出名單、使用中版本、筆數、授權與顯名聲明 |
+| `GET` | `/api/v1/reference-lists` | viewer | 列出名單、使用中版本、筆數、授權與顯名聲明。每份名單另有 `key_normalizer_current`（布林）：這份名單現在能不能拿來比對實體。`false` 表示沒有使用中的版本（此時 `active_version` 為 `null`），或名單是用舊版名稱比對規則匯入的 |
 | `POST` | `/api/v1/admin/reference-lists/{name}/versions` | admin | 匯入新版本（通常由 `osint-cli reference-list import` 呼叫）。同一個檔案再匯入回 `unchanged` |
 | `POST` | `/api/v1/admin/reference-lists/{name}/activate` | admin | 把指定版本切成使用中（回退） |
+
+名單產生的合併候選沒有專屬端點：用下方「實體」一節的 `GET /api/v1/resolution-candidates?method=reference_list`
+查看，核准與駁回也走同一組端點。
 
 ---
 

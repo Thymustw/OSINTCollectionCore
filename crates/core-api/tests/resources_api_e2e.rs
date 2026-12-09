@@ -91,7 +91,20 @@ struct TestApi {
     app: Router,
     viewer: String,
     operator: String,
+    /// 名單匯入（`POST /admin/reference-lists/...`）要 admin。
+    admin: String,
     audit: MemoryAuditLog,
+}
+
+/// 既有案例用不到的組裝選項（ADR-018 M-c 的名單方法測試才給值）。
+/// 預設值 = 與 M-c 之前完全相同的組裝：不注入名單、`[auto_approval]` 用預設段。
+#[derive(Default)]
+struct ApiExtras {
+    /// `Some` = 整段 `[auto_approval]` 用這份（含 `enabled`），忽略 `auto_approval_enabled` 旗標。
+    auto_approval: Option<core_config::AutoApprovalSection>,
+    /// `Some` = `AppState.reference_lists` 接上測試 DB，resolver 走 `with_reference_lists`
+    /// （`enabled=false` 時 builder 會自己不接）。`None` = 兩邊都不接。
+    reference_list: Option<resolver::ReferenceListConfig>,
 }
 
 fn build_api(stack: &Stack, producer: Option<Arc<EventProducer>>) -> TestApi {
@@ -106,10 +119,20 @@ fn assemble_test_auto_approval(
     store: storage_postgres::PostgresCanonicalStore,
     enabled: bool,
 ) -> core_api::AutoApprovalState {
-    let section = core_config::AutoApprovalSection {
-        enabled,
-        ..core_config::AutoApprovalSection::default()
-    };
+    assemble_test_auto_approval_from(
+        store,
+        core_config::AutoApprovalSection {
+            enabled,
+            ..core_config::AutoApprovalSection::default()
+        },
+    )
+}
+
+fn assemble_test_auto_approval_from(
+    store: storage_postgres::PostgresCanonicalStore,
+    section: core_config::AutoApprovalSection,
+) -> core_api::AutoApprovalState {
+    let enabled = section.enabled;
     // LLM 維持預設關閉：高信心路徑（exact_identifier 0.95）不需要真的打模型。
     let llm_provider = ai_gateway::OpenAiCompatibleLlmProvider::new(
         &ai_gateway::OpenAiCompatibleLlmProviderConfig {
@@ -180,16 +203,61 @@ fn build_api_full(
     chunks: Option<Arc<core_api::ChunkOpsState>>,
     cooccurrence: Option<Arc<core_api::CooccurrenceOpsState>>,
 ) -> TestApi {
+    build_api_inner(
+        stack,
+        producer,
+        checks,
+        missing,
+        graph_projection,
+        auto_approval_enabled,
+        chunks,
+        cooccurrence,
+        ApiExtras::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_api_inner(
+    stack: &Stack,
+    producer: Option<Arc<EventProducer>>,
+    checks: Vec<Arc<dyn core_api::ReadyCheck>>,
+    missing: Vec<&'static str>,
+    graph_projection: Option<core_api::SharedGraphProjection>,
+    auto_approval_enabled: bool,
+    chunks: Option<Arc<core_api::ChunkOpsState>>,
+    cooccurrence: Option<Arc<core_api::CooccurrenceOpsState>>,
+    extras: ApiExtras,
+) -> TestApi {
     let jwt = JwtService::new(&[b't'; 32], "osint-core", chrono::Duration::hours(1)).expect("jwt");
     let viewer = jwt.issue("e2e-viewer", Role::Viewer).expect("issue");
     let operator = jwt.issue("e2e-operator", Role::Operator).expect("issue");
+    let admin = jwt.issue("e2e-admin", Role::Admin).expect("issue");
     let audit = MemoryAuditLog::new();
-    let auto_approval = Some(Arc::new(assemble_test_auto_approval(
+    let auto_approval = Some(Arc::new(match extras.auto_approval {
+        Some(section) => assemble_test_auto_approval_from(stack.pg.clone(), section),
+        None => assemble_test_auto_approval(stack.pg.clone(), auto_approval_enabled),
+    }));
+    // 與 core-api main.rs 相同的接法：API 與 resolver 共用同一份名單 handle，
+    // resolver 的名單指標記在 `AppState.metrics` 那一份 registry（`GET /metrics` 輸出的就是它）。
+    let metrics = MetricsRegistry::new();
+    let mut resolver_service = resolver::ResolverService::new(
         stack.pg.clone(),
-        auto_approval_enabled,
-    )));
+        storage_core::mock::MockEmbeddingProvider::unsupported(),
+    );
+    let mut reference_lists: Option<core_api::SharedReferenceLists> = None;
+    if let Some(config) = extras.reference_list {
+        let lists: core_api::SharedReferenceLists = Arc::new(stack.pg.clone());
+        resolver_service = resolver_service.with_reference_lists(
+            resolver::ReferenceListWiring {
+                store: lists.clone(),
+                config,
+            },
+            Some(metrics.clone()),
+        );
+        reference_lists = Some(lists);
+    }
     let state = AppState {
-        metrics: MetricsRegistry::new(),
+        metrics,
         auth: AuthState {
             jwt: Arc::new(jwt),
             tokens: Arc::new(MemoryApiTokenStore::new()),
@@ -204,17 +272,14 @@ fn build_api_full(
             stack.pg.clone(),
             producer.clone(),
         ))),
-        resolver: Some(Arc::new(resolver::ResolverService::new(
-            stack.pg.clone(),
-            storage_core::mock::MockEmbeddingProvider::unsupported(),
-        ))),
+        resolver: Some(Arc::new(resolver_service)),
         auto_approval,
         graph_resolver: None,
         graph: None,
         graph_projection,
         chunks: chunks.into(),
         cooccurrence,
-        reference_lists: None,
+        reference_lists,
         reference_lists_config: core_config::ReferenceListsSection::default(),
         import: None,
         search: None.into(),
@@ -259,6 +324,7 @@ fn build_api_full(
         app: router(state),
         viewer,
         operator,
+        admin,
         audit,
     }
 }
@@ -3808,4 +3874,664 @@ async fn manual_merge_endpoint_confirms_pair_candidates() {
         .unwrap()
         .unwrap();
     assert_eq!(got.status, core_model::ResolutionStatus::Confirmed);
+}
+
+// ---------------------------------------------------------------- ADR-018 M-c：名單方法
+//
+// 每支測試一個一次性 DB（`connect_stack`），所以這裡可以直接用 ATT&CK 的真實名稱
+// （`APT28`、`Thrip`…）而不必加 run 專屬字尾——名單方法比的正是名稱原文，加字尾就比不到了。
+
+const RL_LIST: &str = "mitre-attack-enterprise";
+const RL_VERSION: &str = "e2e-18.0";
+
+/// 小型名單 fixture（`external_id`、顯名、別名）。形狀照 ATT&CK 實際資料：
+/// `G0007` 是唯一條目；`Thrip` 同時是 `G0030` Lotus Blossom 的別名與 `G0076` 的名稱
+/// （同一個 key 對到兩筆 entry = 歧義）。
+const RL_FIXTURE: &[(&str, &str, &[&str])] = &[
+    ("G0007", "APT28", &["APT28", "Fancy Bear", "Sofacy"]),
+    (
+        "G0030",
+        "Lotus Blossom",
+        &["Lotus Blossom", "Thrip", "Spring Dragon"],
+    ),
+    ("G0076", "Thrip", &["Thrip"]),
+];
+
+fn reference_list_import_body() -> Value {
+    let entries: Vec<Value> = RL_FIXTURE
+        .iter()
+        .map(|(external_id, canonical_name, aliases)| {
+            json!({
+                "external_id": external_id,
+                "entity_type": "threat_actor",
+                "canonical_name": canonical_name,
+                "aliases": aliases
+                    .iter()
+                    .map(|a| json!({"alias": a, "lang": "en"}))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "source_url": "https://example.invalid/enterprise-attack.json",
+        "license": "https://example.invalid/terms",
+        "attribution": "© e2e fixture. Not real ATT&CK data.",
+        "version": RL_VERSION,
+        "fetched_at": "2026-12-09T00:00:00Z",
+        "source_sha256": "e".repeat(64),
+        "entries": entries,
+    })
+}
+
+/// 走 admin API 匯入 fixture（`AppState.reference_lists` 有接上時才能用）。
+async fn import_reference_list_via_api(api: &TestApi) {
+    let (status, body, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            &format!("/api/v1/admin/reference-lists/{RL_LIST}/versions"),
+            &api.admin,
+            &reference_list_import_body(),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "匯入名單應 201：{body}");
+    assert_eq!(body["outcome"], "imported", "{body}");
+    assert_eq!(body["entry_count"], 3, "{body}");
+    assert_eq!(body["alias_count"], 7, "{body}");
+    assert_eq!(body["active"], true, "{body}");
+}
+
+/// 直接用 store 匯入同一份 fixture（API 沒接名單的組裝用這條）。
+async fn import_reference_list_via_store(stack: &Stack) {
+    use storage_core::ReferenceListStore;
+    let entries: Vec<storage_core::ReferenceEntryInput> = RL_FIXTURE
+        .iter()
+        .map(
+            |(external_id, canonical_name, aliases)| storage_core::ReferenceEntryInput {
+                external_id: (*external_id).into(),
+                entity_type: EntityType::ThreatActor,
+                canonical_name: (*canonical_name).into(),
+                aliases: aliases
+                    .iter()
+                    .map(|a| storage_core::ReferenceAliasInput::new(a, Some("en")))
+                    .collect(),
+            },
+        )
+        .collect();
+    let report = stack
+        .pg
+        .import_version(
+            &storage_core::ReferenceListMeta {
+                name: RL_LIST.into(),
+                source_url: "https://example.invalid/enterprise-attack.json".into(),
+                license: "https://example.invalid/terms".into(),
+                attribution: "© e2e fixture. Not real ATT&CK data.".into(),
+            },
+            &storage_core::ReferenceVersionMeta {
+                version: RL_VERSION.into(),
+                fetched_at: Utc::now(),
+                source_sha256: "e".repeat(64),
+                imported_by: "e2e-store".into(),
+            },
+            &entries,
+        )
+        .await
+        .expect("store 匯入名單");
+    assert_eq!(report.entry_count, 3);
+    assert!(report.active);
+}
+
+/// 寫一個 ThreatActor。`normalized_name` 用生產端同一支函式算，
+/// 測試才量得到「名單別名原文查不查得到 Entity」。
+async fn seed_threat_actor(stack: &Stack, name: &str) -> Entity {
+    let entity = new_entity(
+        EntityType::ThreatActor,
+        name,
+        &core_model::normalize_person_or_org(name),
+    );
+    stack.pg.put_entity(&entity).await.expect("seed 實體");
+    entity
+}
+
+/// `POST /entities/{id}/resolve`，回這次**新寫入**、method 是 `reference_list` 的候選。
+async fn resolve_reference_list(api: &TestApi, entity_id: Uuid) -> Vec<Value> {
+    let (status, body, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            &format!("/api/v1/entities/{entity_id}/resolve"),
+            &api.operator,
+            &json!({}),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "resolve 應 200：{body}");
+    body.as_array()
+        .expect("resolve 回陣列")
+        .iter()
+        .filter(|c| c["method"] == core_model::METHOD_REFERENCE_LIST)
+        .cloned()
+        .collect()
+}
+
+/// `GET /metrics` 的原文（Prometheus text，不是 JSON，所以不走 `send`）。
+async fn metrics_text(app: &Router) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("GET /metrics");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).expect("/metrics 是 UTF-8")
+}
+
+/// 名單方法的指標名稱。從 `resolver::reference_list_metric_names()` 取，不手寫整串；
+/// 名稱被改掉或拿掉時這裡會 panic，而不是讓斷言靜默比到 `None`。
+fn rl_metric(stat: &str) -> &'static str {
+    let suffix = format!("_reference_list_{stat}_total");
+    let names = resolver::reference_list_metric_names();
+    let mut found = names.iter().filter(|n| n.ends_with(&suffix));
+    let name = found
+        .next()
+        .unwrap_or_else(|| panic!("reference_list_metric_names() 裡沒有 `{stat}`：{names:?}"));
+    assert!(
+        found.next().is_none(),
+        "`{stat}` 對到不只一個名稱：{names:?}"
+    );
+    name
+}
+
+/// 讀 `/metrics` 的一個計數；沒有這一行回 `None`（= 沒登錄）。
+fn metric_value(text: &str, name: &str) -> Option<u64> {
+    let prefix = format!("{name} ");
+    text.lines().find_map(|l| {
+        l.strip_prefix(&prefix)
+            .map(|v| v.trim().parse().expect("指標值是整數"))
+    })
+}
+
+/// 測試 DB 裡 method=`reference_list` 的候選列數（不分狀態）。
+async fn reference_list_row_count(stack: &Stack) -> i64 {
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM resolution_candidates WHERE method = $1")
+            .bind(core_model::METHOD_REFERENCE_LIST)
+            .fetch_one(stack.pg.pool())
+            .await
+            .expect("數 resolution_candidates");
+    n
+}
+
+fn build_api_with_reference_list(
+    stack: &Stack,
+    auto_approval: Option<core_config::AutoApprovalSection>,
+    reference_list: Option<resolver::ReferenceListConfig>,
+) -> TestApi {
+    build_api_inner(
+        stack,
+        None,
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        None,
+        None,
+        ApiExtras {
+            auto_approval,
+            reference_list,
+        },
+    )
+}
+
+/// 候選裡 `entity` 這一側的 evidence（evidence 用 a／b 排，不是呼叫方／對象）。
+fn evidence_side<'a>(candidate: &'a Value, hit: &'a Value, entity: &Entity) -> &'a Value {
+    if candidate["entity_a_id"] == entity.id.to_string() {
+        &hit["entity_a"]
+    } else {
+        assert_eq!(
+            candidate["entity_b_id"],
+            entity.id.to_string(),
+            "{candidate}"
+        );
+        &hit["entity_b"]
+    }
+}
+
+/// 名單方法的主線（全部走 HTTP）：admin 匯入名單 → resolve 產生 Pending 候選（唯一條目 0.80、
+/// 歧義 0.45）→ 兩邊各 resolve 一次只有一列 → 待審佇列列得到 → 指標 → approve 合併。
+#[tokio::test]
+async fn reference_list_resolve_candidates_queue_metrics_and_approve() {
+    let stack = connect_stack().await;
+    let api =
+        build_api_with_reference_list(&stack, None, Some(resolver::ReferenceListConfig::default()));
+
+    // 接上但還沒跑過：全部名稱預先登錄成 0（「沒接上」與「接上但 0 次」要分得開）。
+    let text = metrics_text(&api.app).await;
+    for name in resolver::reference_list_metric_names() {
+        assert_eq!(metric_value(&text, name), Some(0), "{name} 應預先登錄成 0");
+    }
+
+    import_reference_list_via_api(&api).await;
+    let apt28 = seed_threat_actor(&stack, "APT28").await;
+    let bear = seed_threat_actor(&stack, "Fancy Bear").await;
+    let lotus = seed_threat_actor(&stack, "Lotus Blossom").await;
+    let thrip = seed_threat_actor(&stack, "Thrip").await;
+
+    // ---- 唯一條目：APT28 ↔ Fancy Bear（都只對到 G0007）----
+    let hits = resolve_reference_list(&api, apt28.id).await;
+    assert_eq!(hits.len(), 1, "APT28 應只有一筆名單候選：{hits:?}");
+    let strong = hits[0].clone();
+    let (a, b) = ResolutionCandidate::ordered_pair(apt28.id, bear.id);
+    assert_eq!(strong["entity_a_id"], a.to_string(), "{strong}");
+    assert_eq!(strong["entity_b_id"], b.to_string(), "{strong}");
+    assert_eq!(strong["status"], "pending", "{strong}");
+    assert_eq!(strong["score"], resolver::REFERENCE_LIST_SCORE, "{strong}");
+    assert_eq!(strong["score"], 0.80, "{strong}");
+    let evidence = &strong["evidence"];
+    assert_eq!(evidence["schema"], "resolution-evidence/v1", "{evidence}");
+    assert_eq!(evidence["method"], "reference_list", "{evidence}");
+    assert_eq!(evidence["stage"], "reference_list", "{evidence}");
+    assert_eq!(evidence["egress"], "none", "{evidence}");
+    assert_eq!(
+        evidence["key_normalizer"],
+        name_lexicon::KEY_NORMALIZER_VERSION,
+        "{evidence}"
+    );
+    assert_eq!(evidence["ambiguous"], false, "{evidence}");
+    assert_eq!(evidence["truncated"], false, "{evidence}");
+    let ev_hits = evidence["hits"].as_array().expect("hits 是陣列");
+    assert_eq!(ev_hits.len(), 1, "{evidence}");
+    let hit = &ev_hits[0];
+    assert_eq!(hit["list"], RL_LIST, "{hit}");
+    assert_eq!(hit["list_version"], RL_VERSION, "{hit}");
+    assert_eq!(hit["entry_external_id"], "G0007", "{hit}");
+    assert_eq!(hit["entry_canonical_name"], "APT28", "{hit}");
+    assert_eq!(hit["entry_entity_type"], "threat_actor", "{hit}");
+    assert_eq!(hit["ambiguous"], false, "{hit}");
+    let apt28_side = evidence_side(&strong, hit, &apt28);
+    assert_eq!(apt28_side["matched_alias"], "APT28", "{hit}");
+    assert_eq!(apt28_side["key"], "apt28", "{hit}");
+    assert_eq!(apt28_side["entries_for_key"], json!(["G0007"]), "{hit}");
+    let bear_side = evidence_side(&strong, hit, &bear);
+    assert_eq!(bear_side["matched_alias"], "Fancy Bear", "{hit}");
+    assert_eq!(bear_side["key"], "fancybear", "{hit}");
+    assert_eq!(bear_side["entries_for_key"], json!(["G0007"]), "{hit}");
+    let strong_id: Uuid = strong["id"].as_str().unwrap().parse().unwrap();
+
+    // ---- 歧義：Lotus Blossom ↔ Thrip（`thrip` 對到 G0030 與 G0076）----
+    let hits = resolve_reference_list(&api, lotus.id).await;
+    assert_eq!(hits.len(), 1, "Lotus Blossom 應只有一筆名單候選：{hits:?}");
+    let weak = hits[0].clone();
+    let (a, b) = ResolutionCandidate::ordered_pair(lotus.id, thrip.id);
+    assert_eq!(weak["entity_a_id"], a.to_string(), "{weak}");
+    assert_eq!(weak["entity_b_id"], b.to_string(), "{weak}");
+    assert_eq!(weak["status"], "pending", "{weak}");
+    assert_eq!(
+        weak["score"],
+        resolver::REFERENCE_LIST_AMBIGUOUS_SCORE,
+        "{weak}"
+    );
+    assert_eq!(weak["score"], 0.45, "{weak}");
+    assert_eq!(weak["evidence"]["ambiguous"], true, "{weak}");
+    let ev_hits = weak["evidence"]["hits"].as_array().expect("hits 是陣列");
+    assert_eq!(ev_hits.len(), 1, "共同的 entry 只有 G0030：{weak}");
+    assert_eq!(ev_hits[0]["entry_external_id"], "G0030", "{weak}");
+    assert_eq!(ev_hits[0]["ambiguous"], true, "{weak}");
+    assert_eq!(
+        evidence_side(&weak, &ev_hits[0], &thrip)["entries_for_key"],
+        json!(["G0030", "G0076"]),
+        "歧義的那一側要列出這個 key 對到的全部 entry：{weak}"
+    );
+    assert_eq!(
+        evidence_side(&weak, &ev_hits[0], &lotus)["entries_for_key"],
+        json!(["G0030"]),
+        "{weak}"
+    );
+    let weak_id: Uuid = weak["id"].as_str().unwrap().parse().unwrap();
+
+    // ---- 從另一邊再 resolve：不新增列（回應只含新寫入的），id 與 evidence 都不變 ----
+    assert_eq!(reference_list_row_count(&stack).await, 2);
+    for (other, candidate_id, first) in [(&bear, strong_id, &strong), (&thrip, weak_id, &weak)] {
+        let again = resolve_reference_list(&api, other.id).await;
+        assert!(
+            again.is_empty(),
+            "同一對已有候選，回應不該再出現新的一筆：{again:?}"
+        );
+        let stored = find_by_cursor(
+            &api.app,
+            &api.viewer,
+            &format!("/api/v1/entities/{}/resolution-candidates", other.id),
+            candidate_id,
+        )
+        .await
+        .expect("從另一端也查得到同一筆候選");
+        assert_eq!(stored["status"], "pending", "{stored}");
+        assert_eq!(stored["score"], first["score"], "{stored}");
+        assert_eq!(
+            stored["evidence"], first["evidence"],
+            "evidence 用 a／b 排，從哪一邊 resolve 內容都相同"
+        );
+    }
+    assert_eq!(
+        reference_list_row_count(&stack).await,
+        2,
+        "兩對各從兩邊 resolve 一次：resolution_candidates 仍只有兩列"
+    );
+
+    // ---- 全域待審佇列 ----
+    for id in [strong_id, weak_id] {
+        let listed = find_by_cursor(
+            &api.app,
+            &api.viewer,
+            "/api/v1/resolution-candidates?status=pending&method=reference_list",
+            id,
+        )
+        .await
+        .expect("pending＋reference_list 應列得到");
+        assert_eq!(listed["method"], "reference_list");
+    }
+    let (status, body, _) = send(
+        &api.app,
+        get(
+            "/api/v1/resolution-candidates?status=pending&method=reference_list",
+            &api.viewer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["items"].as_array().map(Vec::len),
+        Some(2),
+        "一次性 DB 裡名單候選就這兩筆：{body}"
+    );
+    assert!(
+        find_by_cursor(
+            &api.app,
+            &api.viewer,
+            "/api/v1/resolution-candidates?status=pending&method=alias",
+            strong_id,
+        )
+        .await
+        .is_none(),
+        "method=alias 不該回名單候選"
+    );
+
+    // ---- 指標：4 次 resolve 各查一次名單、各組出 1 筆候選（含刷新），其中 2 次是歧義那對 ----
+    let text = metrics_text(&api.app).await;
+    assert_eq!(metric_value(&text, rl_metric("runs")), Some(4), "{text}");
+    assert_eq!(
+        metric_value(&text, rl_metric("candidates")),
+        Some(4),
+        "candidates_total 數的是組出的候選（含刷新既有列），不是新寫入的列數"
+    );
+    assert_eq!(metric_value(&text, rl_metric("ambiguous")), Some(2));
+    assert_eq!(metric_value(&text, rl_metric("stale_skipped")), Some(0));
+    assert_eq!(metric_value(&text, rl_metric("truncated")), Some(0));
+    assert_eq!(metric_value(&text, rl_metric("guard_rejected")), Some(0));
+    assert_eq!(
+        metric_value(&text, resolver::METRIC_REFERENCE_LIST_ERRORS),
+        Some(0),
+        "名單查詢不該有降級"
+    );
+
+    // ---- approve：名單候選走既有的人工核准路徑合併 ----
+    let (status, body, _) = send(
+        &api.app,
+        with_peer(json_request(
+            "POST",
+            &format!("/api/v1/resolution-candidates/{strong_id}/approve"),
+            &api.operator,
+            &json!({"survivor_id": apt28.id, "reason": "ATT&CK G0007 同一組織"}),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["candidate"]["status"], "confirmed", "{body}");
+    assert_eq!(body["candidate"]["method"], "reference_list", "{body}");
+    assert_eq!(body["merge_history"]["survivor_id"], apt28.id.to_string());
+    assert_eq!(body["merge_history"]["merged_id"], bear.id.to_string());
+    let merged = stack.pg.get_entity(bear.id).await.unwrap().unwrap();
+    assert_eq!(
+        merged.merged_into,
+        Some(apt28.id),
+        "Fancy Bear 應併入 APT28"
+    );
+    assert!(
+        find_by_cursor(
+            &api.app,
+            &api.viewer,
+            "/api/v1/resolution-candidates?status=pending&method=reference_list",
+            strong_id,
+        )
+        .await
+        .is_none(),
+        "核准後不該還在待審佇列"
+    );
+    // 另一對沒被動到。
+    let untouched = stack.pg.get_entity(thrip.id).await.unwrap().unwrap();
+    assert!(untouched.merged_into.is_none());
+    let still = stack
+        .pg
+        .get_resolution_candidate(weak_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.status, core_model::ResolutionStatus::Pending);
+}
+
+/// 自動核准開著時，名單候選仍是 Pending、沒有合併——擋下它的是 `eligible_methods` 白名單。
+///
+/// 三種組裝各用一個一次性 DB：
+/// 1. 預設段只把 `enabled` 打開（預設白名單、門檻 0.95／0.70）；
+/// 2. 門檻降到 0.50（0.80 的名單候選分數上已夠格走高信心路徑），白名單仍是預設
+///    → 還是 Pending：證明擋下它的是白名單，不是分數；
+/// 3. 對照組：同樣的低門檻，但把 `reference_list` 加進白名單 → 會自動合併。
+///    沒有這組的話，前兩組在「harness 的自動核准根本沒在跑」時也會通過。
+#[tokio::test]
+async fn reference_list_candidate_stays_pending_under_auto_approval() {
+    let default_enabled = core_config::AutoApprovalSection {
+        enabled: true,
+        ..core_config::AutoApprovalSection::default()
+    };
+    assert!(
+        !default_enabled
+            .eligible_methods
+            .iter()
+            .any(|m| m == core_model::METHOD_REFERENCE_LIST),
+        "預設白名單不該含 reference_list"
+    );
+    let low_threshold = core_config::AutoApprovalSection {
+        auto_confirm_score: 0.50,
+        llm_review_score: 0.50,
+        ..default_enabled.clone()
+    };
+    let mut whitelisted = low_threshold.clone();
+    whitelisted
+        .eligible_methods
+        .push(core_model::METHOD_REFERENCE_LIST.to_string());
+
+    for (label, section, expect_merge) in [
+        ("預設白名單、預設門檻", default_enabled, false),
+        ("預設白名單、門檻 0.50", low_threshold, false),
+        (
+            "對照組：白名單含 reference_list、門檻 0.50",
+            whitelisted,
+            true,
+        ),
+    ] {
+        let stack = connect_stack().await;
+        let api = build_api_with_reference_list(
+            &stack,
+            Some(section),
+            Some(resolver::ReferenceListConfig::default()),
+        );
+        import_reference_list_via_api(&api).await;
+        let apt28 = seed_threat_actor(&stack, "APT28").await;
+        let bear = seed_threat_actor(&stack, "Fancy Bear").await;
+
+        let hits = resolve_reference_list(&api, apt28.id).await;
+        assert_eq!(hits.len(), 1, "{label}：應有一筆名單候選：{hits:?}");
+        let candidate_id: Uuid = hits[0]["id"].as_str().unwrap().parse().unwrap();
+        let stored = stack
+            .pg
+            .get_resolution_candidate(candidate_id)
+            .await
+            .unwrap()
+            .expect("候選已寫入");
+        let apt28_after = stack.pg.get_entity(apt28.id).await.unwrap().unwrap();
+        let bear_after = stack.pg.get_entity(bear.id).await.unwrap().unwrap();
+        let entry = api
+            .audit
+            .entries()
+            .into_iter()
+            .find(|e| {
+                e.action == core_api::AUDIT_ENTITY_RESOLVE
+                    && e.resource_id == Some(apt28.id.to_string())
+                    && e.outcome == "success"
+            })
+            .expect("entity.resolve 成功稽核");
+        let auto_merged = entry.metadata["auto_merged_pairs"].as_u64();
+
+        if expect_merge {
+            assert_eq!(
+                hits[0]["status"], "auto_confirmed",
+                "{label}：對照組應自動核准（否則前兩組的 Pending 證明不了任何事）：{hits:?}"
+            );
+            assert_eq!(
+                stored.status,
+                core_model::ResolutionStatus::AutoConfirmed,
+                "{label}"
+            );
+            assert_eq!(bear_after.merged_into, Some(apt28.id), "{label}");
+            assert_eq!(auto_merged, Some(1), "{label}：{}", entry.metadata);
+        } else {
+            assert_eq!(hits[0]["status"], "pending", "{label}：{hits:?}");
+            assert_eq!(hits[0]["score"], 0.80, "{label}");
+            assert_eq!(
+                stored.status,
+                core_model::ResolutionStatus::Pending,
+                "{label}：名單候選不該被自動核准"
+            );
+            assert!(apt28_after.merged_into.is_none(), "{label}：APT28 被合併了");
+            assert!(
+                bear_after.merged_into.is_none(),
+                "{label}：Fancy Bear 被合併了"
+            );
+            assert_eq!(auto_merged, Some(0), "{label}：{}", entry.metadata);
+            let history = stack
+                .pg
+                .list_merge_history_by_entity(apt28.id, 100)
+                .await
+                .expect("merge history");
+            assert!(
+                history.is_empty(),
+                "{label}：不該有 merge_history：{history:?}"
+            );
+        }
+    }
+}
+
+/// 名單方法關閉（`enabled=false`）或根本沒注入 → 同樣的名單與實體不產生任何名單候選，
+/// `/metrics` 也沒有這組名稱。對照組是上面那支主線測試（同一份資料在啟用時有候選）。
+#[tokio::test]
+async fn reference_list_disabled_or_not_injected_yields_no_candidates() {
+    let disabled = resolver::ReferenceListConfig {
+        enabled: false,
+        ..resolver::ReferenceListConfig::default()
+    };
+    for (label, config) in [("enabled=false", Some(disabled)), ("沒注入", None)] {
+        let stack = connect_stack().await;
+        let api = build_api_with_reference_list(&stack, None, config);
+        // 名單照樣存在於 DB：證明「沒有候選」是因為方法關著，不是因為沒有名單。
+        import_reference_list_via_store(&stack).await;
+        let apt28 = seed_threat_actor(&stack, "APT28").await;
+        let bear = seed_threat_actor(&stack, "Fancy Bear").await;
+
+        for entity in [&apt28, &bear] {
+            let hits = resolve_reference_list(&api, entity.id).await;
+            assert!(hits.is_empty(), "{label}：不該有名單候選：{hits:?}");
+        }
+        assert_eq!(reference_list_row_count(&stack).await, 0, "{label}");
+        let (status, body, _) = send(
+            &api.app,
+            get(
+                "/api/v1/resolution-candidates?method=reference_list",
+                &api.viewer,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{label}：{body}");
+        assert_eq!(body["items"], json!([]), "{label}：{body}");
+        let text = metrics_text(&api.app).await;
+        assert!(
+            !text.contains("osint_resolver_reference_list_"),
+            "{label}：停用或沒接上時不登錄指標：{text}"
+        );
+    }
+}
+
+/// 名單 active 版本的 `key_normalizer` 過時：resolve 不產生名單候選（fail-closed）、
+/// `stale_skipped_total` 增加、`GET /reference-lists` 回 `key_normalizer_current=false`、
+/// 啟動時用的 `warn_stale_reference_lists` 對真實 PG 數得到這份名單。
+#[tokio::test]
+async fn reference_list_stale_key_normalizer_is_skipped_and_reported() {
+    let stack = connect_stack().await;
+    let api =
+        build_api_with_reference_list(&stack, None, Some(resolver::ReferenceListConfig::default()));
+    import_reference_list_via_api(&api).await;
+    let apt28 = seed_threat_actor(&stack, "APT28").await;
+    let bear = seed_threat_actor(&stack, "Fancy Bear").await;
+
+    // 還沒過時：API 回 true、啟動檢查數到 0 份。
+    let (status, body, _) = send(&api.app, get("/api/v1/reference-lists", &api.viewer)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["lists"][0]["list"]["name"], RL_LIST, "{body}");
+    assert_eq!(body["lists"][0]["key_normalizer_current"], true, "{body}");
+    assert_eq!(
+        resolver::warn_stale_reference_lists(&stack.pg, "e2e").await,
+        Some(0)
+    );
+
+    // 只改這個一次性 DB（`stack.pg` 是 TestDatabase 的連線），不是開發 DB。
+    let updated = sqlx::query("UPDATE reference_list_versions SET key_normalizer = 'old'")
+        .execute(stack.pg.pool())
+        .await
+        .expect("把測試 DB 的名單版本改成過時");
+    assert_eq!(updated.rows_affected(), 1, "fixture 只有一個版本");
+
+    for entity in [&apt28, &bear] {
+        let hits = resolve_reference_list(&api, entity.id).await;
+        assert!(hits.is_empty(), "過時的名單不該產生候選：{hits:?}");
+    }
+    assert_eq!(reference_list_row_count(&stack).await, 0);
+
+    // 每次 resolve 用 1 個 key 命中 1 筆過時列。
+    let text = metrics_text(&api.app).await;
+    assert_eq!(metric_value(&text, rl_metric("runs")), Some(2), "{text}");
+    assert_eq!(metric_value(&text, rl_metric("stale_skipped")), Some(2));
+    assert_eq!(metric_value(&text, rl_metric("entry_hits")), Some(0));
+    assert_eq!(metric_value(&text, rl_metric("candidates")), Some(0));
+    assert_eq!(
+        metric_value(&text, resolver::METRIC_REFERENCE_LIST_ERRORS),
+        Some(0),
+        "過時是跳過，不是錯誤"
+    );
+
+    let (status, body, _) = send(&api.app, get("/api/v1/reference-lists", &api.viewer)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let list = &body["lists"][0];
+    assert_eq!(list["key_normalizer_current"], false, "{list}");
+    assert_eq!(list["active_version"]["key_normalizer"], "old", "{list}");
+    assert_eq!(list["active_version"]["version"], RL_VERSION, "{list}");
+    assert_eq!(
+        resolver::warn_stale_reference_lists(&stack.pg, "e2e").await,
+        Some(1),
+        "啟動檢查應數到這份過時的名單"
+    );
 }

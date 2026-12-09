@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
-use core_model::{EntityType, url_norm};
+use core_model::{EntityType, normalize_person_or_org, url_norm};
 use regex::Regex;
 
 /// 抽取器版本。**寫進 `entity_extractions.extractor_version`。**
@@ -830,16 +830,6 @@ fn extract_organizations(names: &[String]) -> Vec<Extracted> {
 // ---------------------------------------------------------------------------
 // 輔助
 // ---------------------------------------------------------------------------
-
-/// Person／Organization 的正規化：小寫 + 空白壓成單一半形空格。
-///
-/// 刻意**不**做更多（不去頭銜、不轉拼音）：那些需要語境判斷，屬於 V0.3 的範圍。
-fn normalize_person_or_org(raw: &str) -> String {
-    raw.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
 
 /// `bob@x.invalid (Bob Smith)` → `Bob Smith`；沒有括號就回原字串。
 fn author_display_name(author: &str) -> String {

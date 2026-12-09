@@ -4,13 +4,19 @@ use chrono::Utc;
 use core_model::{
     Entity, EntityId, EntityType, RESOLUTION_METHODS, ResolutionCandidate, ResolutionStatus,
 };
+use core_observability::MetricsRegistry;
 use serde_json::json;
 use storage_core::{EmbeddingProvider, RelationalStore};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::error::ResolverError;
 use crate::identifier_methods::{check_account_handle, check_alias, check_domain};
 use crate::persist::persist_candidate;
+use crate::reference_list::check_reference_list;
+use crate::reference_list_wiring::{
+    METRIC_REFERENCE_LIST_ERRORS, ReferenceListWiring, record_stats, register_metrics,
+};
 use crate::semantic::check_semantic_similarity;
 
 /// SPEC §10 的既有型別加上 STIX 對應的 ThreatActor／Malware／Indicator，
@@ -89,24 +95,71 @@ const METHOD_NORMALIZED_NAME: &str = RESOLUTION_METHODS[1];
 pub struct ResolverService<S: RelationalStore, E: EmbeddingProvider> {
     store: S,
     embedder: E,
+    /// 名單方法（ADR-018 M-c）。`None` = 沒注入或設定停用，`resolve_entity` 不查名單。
+    /// 刻意不做成泛型參數：名單 store 是 `Arc<dyn ..>`，既有的型別別名都不用改。
+    reference_lists: Option<ReferenceListWiring>,
+    /// 名單方法的指標。只在 `reference_lists` 有值時使用。
+    metrics: Option<MetricsRegistry>,
 }
 
 impl<S: RelationalStore, E: EmbeddingProvider> ResolverService<S, E> {
     #[must_use]
     pub fn new(store: S, embedder: E) -> Self {
-        Self { store, embedder }
+        Self {
+            store,
+            embedder,
+            reference_lists: None,
+            metrics: None,
+        }
+    }
+
+    /// 接上名單方法（ADR-018 M-c）。`wiring.config` 應該來自
+    /// [`crate::assemble_reference_list_config`]（已檢查過型別、已記啟動 log）。
+    ///
+    /// * `wiring.config.enabled = false` → **不接**，等同沒呼叫這個方法（也不登錄指標）。
+    /// * 有給 `metrics` 且啟用 → 先把 [`crate::reference_list_metric_names`] 全部登錄成 0，
+    ///   所以 `/metrics` 上「沒有這組名稱」＝沒接上或停用，「有而且是 0」＝接上了但還沒跑過。
+    ///
+    /// 沒有名單 store 可用（例如沒接上 canonical store）時不要呼叫，維持 [`Self::new`] 的狀態。
+    #[must_use]
+    pub fn with_reference_lists(
+        mut self,
+        wiring: ReferenceListWiring,
+        metrics: Option<MetricsRegistry>,
+    ) -> Self {
+        if !wiring.config.enabled {
+            self.reference_lists = None;
+            self.metrics = None;
+            return self;
+        }
+        if let Some(metrics) = &metrics {
+            register_metrics(metrics);
+        }
+        self.reference_lists = Some(wiring);
+        self.metrics = metrics;
+        self
+    }
+
+    /// 名單方法有沒有接上（有注入且設定啟用）。給組裝端的啟動 log 與測試用。
+    #[must_use]
+    pub fn reference_list_enabled(&self) -> bool {
+        self.reference_lists.is_some()
     }
 
     /// 依序跑所有目前已實作、只需要 Postgres 的掃描方法，回傳**這次新寫入**的 candidate。
     ///
     /// 聚合順序：`normalized_name` → `alias` → `domain` → `semantic_similarity`
-    /// → `account_handle`。`graph_context` 已抽到 [`crate::GraphContextResolver`]，
-    /// 不在這條呼叫鏈上——Neo4j 有獨立的後端可用性，不能拖累另外幾個方法。
+    /// → `account_handle` → `reference_list`（有接上才跑）。`graph_context` 已抽到
+    /// [`crate::GraphContextResolver`]，不在這條呼叫鏈上——Neo4j 有獨立的後端可用性，
+    /// 不能拖累另外幾個方法。
     ///
     /// 寫入走 [`crate::persist::persist_candidate`]（依 `(a,b,method)` upsert，
     /// ADR-018 M-a）：已存在且仍 pending 的候選會刷新 score／evidence、沿用原 id；
     /// 已被處理的不動。兩者都**不**出現在回傳值裡（回傳值仍是「這次新寫入」）。
-    /// storage 錯誤（含 Conflict）一律用 `?` 往上傳播。
+    /// storage 錯誤（含 Conflict）一律用 `?` 往上傳播——**唯一的例外是 `reference_list`**：
+    /// 它查詢出錯時降級（記 warn、計 `osint_resolver_reference_list_errors_total`、
+    /// 這次不產生名單候選），其他方法的候選照常寫入與回傳。代價是呼叫端從回傳值看不出
+    /// 名單段降級了，只能看指標與 log。
     pub async fn resolve_entity(
         &self,
         entity_id: EntityId,
@@ -130,6 +183,7 @@ impl<S: RelationalStore, E: EmbeddingProvider> ResolverService<S, E> {
             .await?,
         );
         candidates.extend(check_account_handle(&self.store, &entity).await?);
+        candidates.extend(self.reference_list_candidates(&entity).await);
 
         let mut written = Vec::new();
         for candidate in candidates {
@@ -138,6 +192,35 @@ impl<S: RelationalStore, E: EmbeddingProvider> ResolverService<S, E> {
             }
         }
         Ok(written)
+    }
+
+    /// 名單方法的候選；沒接上回空。**不回 `Err`**：查詢出錯時降級成空清單
+    /// （名單是輔助證據，不該讓其他方法已經組好的候選一起丟掉）。
+    async fn reference_list_candidates(&self, entity: &Entity) -> Vec<ResolutionCandidate> {
+        let Some(wiring) = &self.reference_lists else {
+            return Vec::new();
+        };
+        match check_reference_list(&self.store, &*wiring.store, entity, &wiring.config).await {
+            Ok(outcome) => {
+                if let Some(metrics) = &self.metrics {
+                    record_stats(metrics, &outcome.stats);
+                }
+                outcome.candidates
+            }
+            Err(err) => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.inc(METRIC_REFERENCE_LIST_ERRORS, 1);
+                }
+                warn!(
+                    entity_id = %entity.id,
+                    entity_type = ?entity.entity_type,
+                    error = %err,
+                    "reference_list 方法查詢失敗，這次 resolve 不產生名單候選；其他方法照常。\
+                     請檢查 canonical store 與參考名單資料表是否可用"
+                );
+                Vec::new()
+            }
+        }
     }
 
     /// 只跑 `semantic_similarity`，回傳**這次新寫入**的 candidate。
@@ -239,28 +322,16 @@ fn normalized_name_candidate(entity: &Entity, other: &Entity) -> ResolutionCandi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
 
-    use async_trait::async_trait;
     use chrono::{TimeZone, Utc};
-    use core_model::{
-        AiRun, AiRunId, Candidate, CandidateEvidence, CandidateEvidenceId, CandidateId,
-        CandidateStatus, Collection, CollectionId, Connector, ConnectorId, Document, DocumentId,
-        DocumentType, DuplicateGroup, DuplicateGroupId, Embedding, EmbeddingTarget, EntityAlias,
-        EntityAliasId, EntityExtraction, EntityExtractionId, EntityIdentifier, EntityIdentifierId,
-        Event, EventId, FailedEvent, FailedEventId, Job, JobId, JobStatus, MergeHistory,
-        MergeHistoryId, NetworkRule, NetworkRuleId, ObjectId, Provenance, ProvenanceId,
-        RawEvidence, RawEvidenceId, Relationship, RelationshipEvidence, RelationshipEvidenceId,
-        RelationshipId, RelationshipType, ResolutionCandidateId, Seed, SeedId, Source, SourceId,
-    };
+    use core_model::{EntityAlias, EntityIdentifier};
     use serde_json::json;
-    use storage_core::health::{HealthProvider, StorageHealth};
+    use storage_core::StorageError;
     use storage_core::mock::{MockEmbeddingProvider, MockGraphStore};
-    use storage_core::traits::SimhashCandidate;
-    use storage_core::{GraphEdge, GraphNode, GraphStore, StorageError};
+    use storage_core::{GraphEdge, GraphNode, GraphStore};
 
     use crate::GraphContextResolver;
+    use crate::test_support::MemoryStore;
 
     fn ts() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 9, 12, 8, 0, 0).unwrap()
@@ -281,76 +352,6 @@ mod tests {
         }
     }
 
-    /// resolver 單元測試用的最小 RelationalStore。
-    ///
-    /// 實作 `get_entity`／`find_entity_by_normalized_name`／
-    /// `put_resolution_candidate`／alias 查詢／`list_relationships_by_object`／
-    /// identifier 反查；其餘方法回 `UnsupportedCapability`。**不要**把這個當生產 adapter。
-    struct MemoryStore {
-        inner: Mutex<Inner>,
-    }
-
-    struct Inner {
-        entities: HashMap<EntityId, Entity>,
-        /// `(entity_type, normalized_name)` → Entity。同鍵後寫覆蓋。
-        by_name: HashMap<(EntityType, String), Entity>,
-        candidates: HashMap<(EntityId, EntityId, String), ResolutionCandidate>,
-        aliases: Vec<EntityAlias>,
-        relationships: Vec<Relationship>,
-        identifiers: Vec<EntityIdentifier>,
-        queried_types: Vec<EntityType>,
-        /// 下一次 `put_resolution_candidate` 強制回 Conflict，測完自動清掉。
-        force_conflict: bool,
-    }
-
-    impl MemoryStore {
-        fn new() -> Self {
-            Self {
-                inner: Mutex::new(Inner {
-                    entities: HashMap::new(),
-                    by_name: HashMap::new(),
-                    candidates: HashMap::new(),
-                    aliases: Vec::new(),
-                    relationships: Vec::new(),
-                    identifiers: Vec::new(),
-                    queried_types: Vec::new(),
-                    force_conflict: false,
-                }),
-            }
-        }
-
-        fn seed(&self, e: Entity) {
-            let mut inner = self.inner.lock().expect("mutex");
-            inner
-                .by_name
-                .insert((e.entity_type, e.normalized_name.clone()), e.clone());
-            inner.entities.insert(e.id, e);
-        }
-
-        fn seed_alias(&self, row: EntityAlias) {
-            self.inner.lock().expect("mutex").aliases.push(row);
-        }
-
-        fn seed_identifier(&self, row: EntityIdentifier) {
-            self.inner.lock().expect("mutex").identifiers.push(row);
-        }
-
-        fn force_next_put_conflict(&self) {
-            self.inner.lock().expect("mutex").force_conflict = true;
-        }
-
-        fn queried_types(&self) -> Vec<EntityType> {
-            self.inner.lock().expect("mutex").queried_types.clone()
-        }
-
-        fn unsupported<T>(capability: &'static str) -> Result<T, StorageError> {
-            Err(StorageError::UnsupportedCapability {
-                backend: "memory-resolver-test",
-                capability,
-            })
-        }
-    }
-
     fn alias(entity_id: EntityId, text: &str, confidence: f64) -> EntityAlias {
         EntityAlias {
             id: Uuid::now_v7(),
@@ -366,910 +367,6 @@ mod tests {
 
     fn svc(store: MemoryStore) -> ResolverService<MemoryStore, MockEmbeddingProvider> {
         ResolverService::new(store, MockEmbeddingProvider::unsupported())
-    }
-
-    #[async_trait]
-    impl HealthProvider for MemoryStore {
-        async fn health(&self) -> Result<StorageHealth, StorageError> {
-            Ok(StorageHealth::ok(
-                "memory-resolver-test",
-                "resolver 單元測試用記憶體 store",
-            ))
-        }
-    }
-
-    #[async_trait]
-    impl RelationalStore for MemoryStore {
-        async fn get_entity(&self, id: EntityId) -> Result<Option<Entity>, StorageError> {
-            Ok(self.inner.lock().expect("mutex").entities.get(&id).cloned())
-        }
-
-        async fn find_entity_by_normalized_name(
-            &self,
-            entity_type: EntityType,
-            normalized_name: &str,
-        ) -> Result<Option<Entity>, StorageError> {
-            let mut inner = self.inner.lock().expect("mutex");
-            inner.queried_types.push(entity_type);
-            Ok(inner
-                .by_name
-                .get(&(entity_type, normalized_name.to_string()))
-                .cloned())
-        }
-
-        async fn put_resolution_candidate(
-            &self,
-            candidate: &ResolutionCandidate,
-        ) -> Result<(), StorageError> {
-            if candidate.entity_a_id >= candidate.entity_b_id {
-                return Err(StorageError::ConstraintViolation {
-                    message: "entity_a_id 必須小於 entity_b_id".into(),
-                });
-            }
-            let mut inner = self.inner.lock().expect("mutex");
-            if inner.force_conflict {
-                inner.force_conflict = false;
-                return Err(StorageError::Conflict {
-                    message: "測試注入：同一對同一方法已存在".into(),
-                });
-            }
-            let key = (
-                candidate.entity_a_id,
-                candidate.entity_b_id,
-                candidate.method.clone(),
-            );
-            if inner.candidates.contains_key(&key) {
-                return Err(StorageError::Conflict {
-                    message: "同一對同一方法已存在".into(),
-                });
-            }
-            inner.candidates.insert(key, candidate.clone());
-            Ok(())
-        }
-
-        /// 語意比照 PG／SQLite adapter：pending 只刷新 score／evidence，
-        /// 已處理的不動；`force_conflict` 讓下一次呼叫回 Conflict（測傳播）。
-        async fn upsert_resolution_candidate(
-            &self,
-            candidate: &ResolutionCandidate,
-        ) -> Result<ResolutionCandidate, StorageError> {
-            if candidate.entity_a_id >= candidate.entity_b_id {
-                return Err(StorageError::ConstraintViolation {
-                    message: "entity_a_id 必須小於 entity_b_id".into(),
-                });
-            }
-            let mut inner = self.inner.lock().expect("mutex");
-            if inner.force_conflict {
-                inner.force_conflict = false;
-                return Err(StorageError::Conflict {
-                    message: "測試注入：非預期的寫入衝突".into(),
-                });
-            }
-            let key = (
-                candidate.entity_a_id,
-                candidate.entity_b_id,
-                candidate.method.clone(),
-            );
-            let stored = match inner.candidates.get_mut(&key) {
-                Some(existing) if existing.status == ResolutionStatus::Pending => {
-                    existing.score = candidate.score;
-                    existing.evidence = candidate.evidence.clone();
-                    existing.clone()
-                }
-                Some(existing) => existing.clone(),
-                None => {
-                    inner.candidates.insert(key, candidate.clone());
-                    candidate.clone()
-                }
-            };
-            Ok(stored)
-        }
-
-        async fn put_source(&self, _: &Source) -> Result<(), StorageError> {
-            Self::unsupported("put_source")
-        }
-        async fn get_source(&self, _: SourceId) -> Result<Option<Source>, StorageError> {
-            Self::unsupported("get_source")
-        }
-        async fn delete_source(&self, _: SourceId) -> Result<bool, StorageError> {
-            Self::unsupported("delete_source")
-        }
-        async fn list_sources(
-            &self,
-            _: Option<SourceId>,
-            _: u32,
-        ) -> Result<Vec<Source>, StorageError> {
-            Self::unsupported("list_sources")
-        }
-        async fn put_network_rule(&self, _: &NetworkRule) -> Result<(), StorageError> {
-            Self::unsupported("put_network_rule")
-        }
-        async fn get_network_rule(
-            &self,
-            _: NetworkRuleId,
-        ) -> Result<Option<NetworkRule>, StorageError> {
-            Self::unsupported("get_network_rule")
-        }
-        async fn list_network_rules(&self, _: SourceId) -> Result<Vec<NetworkRule>, StorageError> {
-            Self::unsupported("list_network_rules")
-        }
-        async fn delete_network_rule(&self, _: NetworkRuleId) -> Result<bool, StorageError> {
-            Self::unsupported("delete_network_rule")
-        }
-        async fn put_connector(&self, _: &Connector) -> Result<(), StorageError> {
-            Self::unsupported("put_connector")
-        }
-        async fn get_connector(&self, _: ConnectorId) -> Result<Option<Connector>, StorageError> {
-            Self::unsupported("get_connector")
-        }
-        async fn delete_connector(&self, _: ConnectorId) -> Result<bool, StorageError> {
-            Self::unsupported("delete_connector")
-        }
-        async fn list_enabled_connectors(&self) -> Result<Vec<Connector>, StorageError> {
-            Self::unsupported("list_enabled_connectors")
-        }
-        async fn list_connectors(
-            &self,
-            _: Option<ConnectorId>,
-            _: u32,
-        ) -> Result<Vec<Connector>, StorageError> {
-            Self::unsupported("list_connectors")
-        }
-        async fn list_connectors_by_enabled(
-            &self,
-            _: Option<bool>,
-            _: Option<ConnectorId>,
-            _: u32,
-        ) -> Result<Vec<Connector>, StorageError> {
-            Self::unsupported("list_connectors_by_enabled")
-        }
-        async fn put_collection(&self, _: &Collection) -> Result<(), StorageError> {
-            Self::unsupported("put_collection")
-        }
-        async fn get_collection(
-            &self,
-            _: CollectionId,
-        ) -> Result<Option<Collection>, StorageError> {
-            Self::unsupported("get_collection")
-        }
-        async fn delete_collection(&self, _: CollectionId) -> Result<bool, StorageError> {
-            Self::unsupported("delete_collection")
-        }
-        async fn list_collections(
-            &self,
-            _: Option<CollectionId>,
-            _: u32,
-        ) -> Result<Vec<Collection>, StorageError> {
-            Self::unsupported("list_collections")
-        }
-        async fn link_collection_source(
-            &self,
-            _: CollectionId,
-            _: SourceId,
-        ) -> Result<(), StorageError> {
-            Self::unsupported("link_collection_source")
-        }
-        async fn link_collection_connector(
-            &self,
-            _: CollectionId,
-            _: ConnectorId,
-        ) -> Result<(), StorageError> {
-            Self::unsupported("link_collection_connector")
-        }
-        async fn link_collection_object(
-            &self,
-            _: CollectionId,
-            _: ObjectId,
-        ) -> Result<(), StorageError> {
-            Self::unsupported("link_collection_object")
-        }
-        async fn list_collection_sources(
-            &self,
-            _: CollectionId,
-            _: u32,
-        ) -> Result<Vec<SourceId>, StorageError> {
-            Self::unsupported("list_collection_sources")
-        }
-        async fn list_collection_connectors(
-            &self,
-            _: CollectionId,
-            _: u32,
-        ) -> Result<Vec<ConnectorId>, StorageError> {
-            Self::unsupported("list_collection_connectors")
-        }
-        async fn list_collection_objects(
-            &self,
-            _: CollectionId,
-            _: u32,
-        ) -> Result<Vec<ObjectId>, StorageError> {
-            Self::unsupported("list_collection_objects")
-        }
-        async fn list_collections_by_source(
-            &self,
-            _: SourceId,
-            _: u32,
-        ) -> Result<Vec<CollectionId>, StorageError> {
-            Self::unsupported("list_collections_by_source")
-        }
-        async fn list_collections_by_connector(
-            &self,
-            _: ConnectorId,
-            _: u32,
-        ) -> Result<Vec<CollectionId>, StorageError> {
-            Self::unsupported("list_collections_by_connector")
-        }
-        async fn list_collections_by_raw_evidence(
-            &self,
-            _: RawEvidenceId,
-            _: u32,
-        ) -> Result<Vec<CollectionId>, StorageError> {
-            Self::unsupported("list_collections_by_raw_evidence")
-        }
-        async fn unlink_collection_source(
-            &self,
-            _: CollectionId,
-            _: SourceId,
-        ) -> Result<bool, StorageError> {
-            Self::unsupported("unlink_collection_source")
-        }
-        async fn unlink_collection_connector(
-            &self,
-            _: CollectionId,
-            _: ConnectorId,
-        ) -> Result<bool, StorageError> {
-            Self::unsupported("unlink_collection_connector")
-        }
-        async fn link_collection_members(
-            &self,
-            _: CollectionId,
-            _: &[SourceId],
-            _: &[ConnectorId],
-        ) -> Result<(), StorageError> {
-            Self::unsupported("link_collection_members")
-        }
-        async fn create_collection_with_members(
-            &self,
-            _: &Collection,
-            _: &[SourceId],
-            _: &[ConnectorId],
-        ) -> Result<(), StorageError> {
-            Self::unsupported("create_collection_with_members")
-        }
-        async fn insert_raw_evidence(
-            &self,
-            _: &RawEvidence,
-            _: &[CollectionId],
-        ) -> Result<(), StorageError> {
-            Self::unsupported("insert_raw_evidence")
-        }
-        async fn get_raw_evidence(
-            &self,
-            _: RawEvidenceId,
-        ) -> Result<Option<RawEvidence>, StorageError> {
-            Self::unsupported("get_raw_evidence")
-        }
-        async fn list_raw_evidence(
-            &self,
-            _: Option<RawEvidenceId>,
-            _: u32,
-        ) -> Result<Vec<RawEvidence>, StorageError> {
-            Self::unsupported("list_raw_evidence")
-        }
-        async fn list_raw_evidence_by_source(
-            &self,
-            _: SourceId,
-            _: Option<RawEvidenceId>,
-            _: u32,
-        ) -> Result<Vec<RawEvidence>, StorageError> {
-            Self::unsupported("list_raw_evidence_by_source")
-        }
-        async fn put_document(&self, _: &Document) -> Result<(), StorageError> {
-            Self::unsupported("put_document")
-        }
-        async fn get_document(&self, _: DocumentId) -> Result<Option<Document>, StorageError> {
-            Self::unsupported("get_document")
-        }
-        async fn delete_document(&self, _: DocumentId) -> Result<bool, StorageError> {
-            Self::unsupported("delete_document")
-        }
-        async fn list_documents(
-            &self,
-            _: Option<DocumentId>,
-            _: u32,
-        ) -> Result<Vec<Document>, StorageError> {
-            Self::unsupported("list_documents")
-        }
-        async fn list_documents_filtered(
-            &self,
-            _: Option<DocumentType>,
-            _: bool,
-            _: Option<DocumentId>,
-            _: u32,
-        ) -> Result<Vec<Document>, StorageError> {
-            Self::unsupported("list_documents_filtered")
-        }
-        async fn put_entity(&self, _: &Entity) -> Result<(), StorageError> {
-            Self::unsupported("put_entity")
-        }
-        async fn delete_entity(&self, _: EntityId) -> Result<bool, StorageError> {
-            Self::unsupported("delete_entity")
-        }
-        async fn list_entities(
-            &self,
-            _: Option<EntityId>,
-            _: u32,
-        ) -> Result<Vec<Entity>, StorageError> {
-            Self::unsupported("list_entities")
-        }
-        async fn list_entities_by_type(
-            &self,
-            entity_type: Option<EntityType>,
-            after: Option<EntityId>,
-            limit: u32,
-        ) -> Result<Vec<Entity>, StorageError> {
-            let inner = self.inner.lock().expect("mutex");
-            let mut items: Vec<Entity> = inner
-                .entities
-                .values()
-                .filter(|e| entity_type.is_none_or(|t| e.entity_type == t))
-                .cloned()
-                .collect();
-            items.sort_by_key(|a| std::cmp::Reverse(a.id));
-            if let Some(after) = after {
-                items.retain(|e| e.id < after);
-            }
-            items.truncate(limit as usize);
-            Ok(items)
-        }
-        async fn put_relationship(&self, _: &Relationship) -> Result<(), StorageError> {
-            Self::unsupported("put_relationship")
-        }
-        async fn get_relationship(
-            &self,
-            _: RelationshipId,
-        ) -> Result<Option<Relationship>, StorageError> {
-            Self::unsupported("get_relationship")
-        }
-        async fn delete_relationship(&self, _: RelationshipId) -> Result<bool, StorageError> {
-            Self::unsupported("delete_relationship")
-        }
-        async fn list_relationships_by_object(
-            &self,
-            object_id: ObjectId,
-            limit: u32,
-        ) -> Result<Vec<Relationship>, StorageError> {
-            let inner = self.inner.lock().expect("mutex");
-            let mut items: Vec<Relationship> = inner
-                .relationships
-                .iter()
-                .filter(|r| r.source_object_id == object_id || r.target_object_id == object_id)
-                .cloned()
-                .collect();
-            items.sort_by_key(|a| std::cmp::Reverse(a.id));
-            items.truncate(limit as usize);
-            Ok(items)
-        }
-        async fn list_relationships(
-            &self,
-            _: Option<RelationshipId>,
-            _: u32,
-        ) -> Result<Vec<Relationship>, StorageError> {
-            Self::unsupported("list_relationships")
-        }
-        async fn list_relationships_by_type(
-            &self,
-            _: Option<RelationshipType>,
-            _: Option<RelationshipId>,
-            _: u32,
-        ) -> Result<Vec<Relationship>, StorageError> {
-            Self::unsupported("list_relationships_by_type")
-        }
-        async fn put_relationship_evidence(
-            &self,
-            _: &RelationshipEvidence,
-        ) -> Result<(), StorageError> {
-            Self::unsupported("put_relationship_evidence")
-        }
-        async fn get_relationship_evidence(
-            &self,
-            _: RelationshipEvidenceId,
-        ) -> Result<Option<RelationshipEvidence>, StorageError> {
-            Self::unsupported("get_relationship_evidence")
-        }
-        async fn list_relationship_evidence(
-            &self,
-            _: RelationshipId,
-            _: u32,
-        ) -> Result<Vec<RelationshipEvidence>, StorageError> {
-            Self::unsupported("list_relationship_evidence")
-        }
-        async fn put_event(&self, _: &Event) -> Result<(), StorageError> {
-            Self::unsupported("put_event")
-        }
-        async fn get_event(&self, _: EventId) -> Result<Option<Event>, StorageError> {
-            Self::unsupported("get_event")
-        }
-        async fn delete_event(&self, _: EventId) -> Result<bool, StorageError> {
-            Self::unsupported("delete_event")
-        }
-        async fn list_events(
-            &self,
-            _: Option<EventId>,
-            _: u32,
-        ) -> Result<Vec<Event>, StorageError> {
-            Self::unsupported("list_events")
-        }
-        async fn put_provenance(&self, _: &Provenance) -> Result<(), StorageError> {
-            Self::unsupported("put_provenance")
-        }
-        async fn get_provenance(
-            &self,
-            _: ProvenanceId,
-        ) -> Result<Option<Provenance>, StorageError> {
-            Self::unsupported("get_provenance")
-        }
-        async fn list_provenance_by_raw_evidence(
-            &self,
-            _: RawEvidenceId,
-        ) -> Result<Vec<Provenance>, StorageError> {
-            Self::unsupported("list_provenance_by_raw_evidence")
-        }
-        async fn list_provenance_by_subject(
-            &self,
-            _: ObjectId,
-        ) -> Result<Vec<Provenance>, StorageError> {
-            Self::unsupported("list_provenance_by_subject")
-        }
-        async fn put_job(&self, _: &Job) -> Result<(), StorageError> {
-            Self::unsupported("put_job")
-        }
-        async fn get_job(&self, _: JobId) -> Result<Option<Job>, StorageError> {
-            Self::unsupported("get_job")
-        }
-        async fn delete_job(&self, _: JobId) -> Result<bool, StorageError> {
-            Self::unsupported("delete_job")
-        }
-        async fn list_jobs(&self, _: Option<JobId>, _: u32) -> Result<Vec<Job>, StorageError> {
-            Self::unsupported("list_jobs")
-        }
-        async fn list_jobs_by_status(
-            &self,
-            _: JobStatus,
-            _: Option<JobId>,
-            _: u32,
-        ) -> Result<Vec<Job>, StorageError> {
-            Self::unsupported("list_jobs_by_status")
-        }
-        async fn find_document_ids_by_external_key(
-            &self,
-            _: &str,
-            _: DocumentId,
-            _: u32,
-        ) -> Result<Vec<DocumentId>, StorageError> {
-            Self::unsupported("find_document_ids_by_external_key")
-        }
-        async fn find_document_ids_by_canonical_url(
-            &self,
-            _: &str,
-            _: DocumentId,
-            _: u32,
-        ) -> Result<Vec<DocumentId>, StorageError> {
-            Self::unsupported("find_document_ids_by_canonical_url")
-        }
-        async fn find_document_ids_by_content_hash(
-            &self,
-            _: &str,
-            _: DocumentId,
-            _: u32,
-        ) -> Result<Vec<DocumentId>, StorageError> {
-            Self::unsupported("find_document_ids_by_content_hash")
-        }
-        async fn find_simhash_candidates(
-            &self,
-            _: i64,
-            _: u32,
-            _: DocumentId,
-            _: u32,
-        ) -> Result<Vec<SimhashCandidate>, StorageError> {
-            Self::unsupported("find_simhash_candidates")
-        }
-        async fn put_duplicate_group(&self, _: &DuplicateGroup) -> Result<(), StorageError> {
-            Self::unsupported("put_duplicate_group")
-        }
-        async fn get_duplicate_group(
-            &self,
-            _: DuplicateGroupId,
-        ) -> Result<Option<DuplicateGroup>, StorageError> {
-            Self::unsupported("get_duplicate_group")
-        }
-        async fn get_duplicate_group_by_member(
-            &self,
-            _: ObjectId,
-        ) -> Result<Option<DuplicateGroup>, StorageError> {
-            Self::unsupported("get_duplicate_group_by_member")
-        }
-        async fn list_duplicate_groups_by_canonical(
-            &self,
-            _: ObjectId,
-            _: u32,
-        ) -> Result<Vec<DuplicateGroup>, StorageError> {
-            Self::unsupported("list_duplicate_groups_by_canonical")
-        }
-        async fn put_entity_extraction(&self, _: &EntityExtraction) -> Result<(), StorageError> {
-            Self::unsupported("put_entity_extraction")
-        }
-        async fn get_entity_extraction(
-            &self,
-            _: EntityExtractionId,
-        ) -> Result<Option<EntityExtraction>, StorageError> {
-            Self::unsupported("get_entity_extraction")
-        }
-        async fn list_entity_extractions_by_object(
-            &self,
-            _: ObjectId,
-            _: u32,
-        ) -> Result<Vec<EntityExtraction>, StorageError> {
-            Self::unsupported("list_entity_extractions_by_object")
-        }
-        async fn list_entity_extractions_by_entity(
-            &self,
-            _: EntityId,
-            _: u32,
-        ) -> Result<Vec<EntityExtraction>, StorageError> {
-            Self::unsupported("list_entity_extractions_by_entity")
-        }
-        async fn list_sources_by_entity(
-            &self,
-            _: EntityId,
-            _: u32,
-        ) -> Result<Vec<SourceId>, StorageError> {
-            Self::unsupported("list_sources_by_entity")
-        }
-        async fn put_entity_alias(&self, _: &EntityAlias) -> Result<(), StorageError> {
-            Self::unsupported("put_entity_alias")
-        }
-        async fn get_entity_alias(
-            &self,
-            _: EntityAliasId,
-        ) -> Result<Option<EntityAlias>, StorageError> {
-            Self::unsupported("get_entity_alias")
-        }
-        async fn list_entity_aliases_by_entity(
-            &self,
-            entity_id: EntityId,
-            limit: u32,
-        ) -> Result<Vec<EntityAlias>, StorageError> {
-            let inner = self.inner.lock().expect("mutex");
-            let mut items: Vec<EntityAlias> = inner
-                .aliases
-                .iter()
-                .filter(|a| a.entity_id == entity_id)
-                .cloned()
-                .collect();
-            items.sort_by_key(|a| a.id);
-            items.truncate(limit as usize);
-            Ok(items)
-        }
-        async fn find_entity_aliases_by_text(
-            &self,
-            alias: &str,
-            limit: u32,
-        ) -> Result<Vec<EntityAlias>, StorageError> {
-            let inner = self.inner.lock().expect("mutex");
-            let mut items: Vec<EntityAlias> = inner
-                .aliases
-                .iter()
-                .filter(|a| a.alias == alias)
-                .cloned()
-                .collect();
-            items.sort_by_key(|a| a.id);
-            items.truncate(limit as usize);
-            Ok(items)
-        }
-        async fn put_entity_identifier(&self, _: &EntityIdentifier) -> Result<(), StorageError> {
-            Self::unsupported("put_entity_identifier")
-        }
-        async fn get_entity_identifier(
-            &self,
-            _: EntityIdentifierId,
-        ) -> Result<Option<EntityIdentifier>, StorageError> {
-            Self::unsupported("get_entity_identifier")
-        }
-        async fn list_entity_identifiers_by_entity(
-            &self,
-            entity_id: EntityId,
-            limit: u32,
-        ) -> Result<Vec<EntityIdentifier>, StorageError> {
-            let inner = self.inner.lock().expect("mutex");
-            let mut items: Vec<EntityIdentifier> = inner
-                .identifiers
-                .iter()
-                .filter(|i| i.entity_id == entity_id)
-                .cloned()
-                .collect();
-            items.sort_by_key(|a| a.id);
-            items.truncate(limit as usize);
-            Ok(items)
-        }
-        async fn find_entity_identifier_owner(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<Option<EntityIdentifier>, StorageError> {
-            Self::unsupported("find_entity_identifier_owner")
-        }
-        async fn find_entity_identifiers_by_normalized_value(
-            &self,
-            normalized_value: &str,
-            limit: u32,
-        ) -> Result<Vec<EntityIdentifier>, StorageError> {
-            let inner = self.inner.lock().expect("mutex");
-            let mut items: Vec<EntityIdentifier> = inner
-                .identifiers
-                .iter()
-                .filter(|i| i.normalized_value == normalized_value)
-                .cloned()
-                .collect();
-            items.sort_by_key(|a| a.id);
-            items.truncate(limit as usize);
-            Ok(items)
-        }
-        async fn get_resolution_candidate(
-            &self,
-            _: ResolutionCandidateId,
-        ) -> Result<Option<ResolutionCandidate>, StorageError> {
-            Self::unsupported("get_resolution_candidate")
-        }
-        async fn list_resolution_candidates(
-            &self,
-            _: Option<ResolutionStatus>,
-            _: Option<&str>,
-            _: Option<ResolutionCandidateId>,
-            _: u32,
-        ) -> Result<Vec<ResolutionCandidate>, StorageError> {
-            Self::unsupported("list_resolution_candidates")
-        }
-        async fn list_resolution_candidates_by_entity(
-            &self,
-            _: EntityId,
-            _: Option<ResolutionStatus>,
-            _: Option<ResolutionCandidateId>,
-            _: u32,
-        ) -> Result<Vec<ResolutionCandidate>, StorageError> {
-            Self::unsupported("list_resolution_candidates_by_entity")
-        }
-        async fn update_resolution_candidate_status(
-            &self,
-            _: ResolutionCandidateId,
-            _: ResolutionStatus,
-            _: chrono::DateTime<Utc>,
-        ) -> Result<bool, StorageError> {
-            Self::unsupported("update_resolution_candidate_status")
-        }
-        async fn update_resolution_candidate_status_if(
-            &self,
-            _: ResolutionCandidateId,
-            _: ResolutionStatus,
-            _: ResolutionStatus,
-            _: chrono::DateTime<Utc>,
-        ) -> Result<bool, StorageError> {
-            Self::unsupported("update_resolution_candidate_status_if")
-        }
-        async fn update_pending_resolution_candidates_for_pair(
-            &self,
-            _: EntityId,
-            _: EntityId,
-            _: ResolutionStatus,
-            _: chrono::DateTime<Utc>,
-        ) -> Result<u64, StorageError> {
-            Self::unsupported("update_pending_resolution_candidates_for_pair")
-        }
-        async fn put_seed(&self, _: &Seed) -> Result<(), StorageError> {
-            Self::unsupported("put_seed")
-        }
-        async fn get_seed(&self, _: SeedId) -> Result<Option<Seed>, StorageError> {
-            Self::unsupported("get_seed")
-        }
-        async fn list_seeds(
-            &self,
-            _: Option<&str>,
-            _: Option<SeedId>,
-            _: u32,
-        ) -> Result<Vec<Seed>, StorageError> {
-            Self::unsupported("list_seeds")
-        }
-        async fn list_seeds_by_collection(
-            &self,
-            _: CollectionId,
-            _: Option<&str>,
-            _: Option<SeedId>,
-            _: u32,
-        ) -> Result<Vec<Seed>, StorageError> {
-            Self::unsupported("list_seeds_by_collection")
-        }
-        async fn update_seed_status(&self, _: SeedId, _: &str) -> Result<bool, StorageError> {
-            Self::unsupported("update_seed_status")
-        }
-        async fn put_candidate(&self, _: &Candidate) -> Result<(), StorageError> {
-            Self::unsupported("put_candidate")
-        }
-        async fn get_candidate(&self, _: CandidateId) -> Result<Option<Candidate>, StorageError> {
-            Self::unsupported("get_candidate")
-        }
-        async fn list_candidates(
-            &self,
-            _: Option<CandidateStatus>,
-            _: Option<CandidateId>,
-            _: u32,
-        ) -> Result<Vec<Candidate>, StorageError> {
-            Self::unsupported("list_candidates")
-        }
-        async fn list_candidates_by_collection(
-            &self,
-            _: CollectionId,
-            _: Option<CandidateStatus>,
-            _: Option<CandidateId>,
-            _: u32,
-        ) -> Result<Vec<Candidate>, StorageError> {
-            Self::unsupported("list_candidates_by_collection")
-        }
-        async fn update_candidate_status(
-            &self,
-            _: CandidateId,
-            _: CandidateStatus,
-            _: chrono::DateTime<Utc>,
-        ) -> Result<bool, StorageError> {
-            Self::unsupported("update_candidate_status")
-        }
-        async fn put_candidate_evidence(&self, _: &CandidateEvidence) -> Result<(), StorageError> {
-            Self::unsupported("put_candidate_evidence")
-        }
-        async fn record_candidate_discovery(
-            &self,
-            _: &Candidate,
-            _: &CandidateEvidence,
-        ) -> Result<storage_core::CandidateDiscoveryOutcome, StorageError> {
-            Self::unsupported("record_candidate_discovery")
-        }
-        async fn get_candidate_evidence(
-            &self,
-            _: CandidateEvidenceId,
-        ) -> Result<Option<CandidateEvidence>, StorageError> {
-            Self::unsupported("get_candidate_evidence")
-        }
-        async fn list_candidate_evidence_by_candidate(
-            &self,
-            _: CandidateId,
-            _: u32,
-        ) -> Result<Vec<CandidateEvidence>, StorageError> {
-            Self::unsupported("list_candidate_evidence_by_candidate")
-        }
-        async fn put_ai_run(&self, _: &AiRun) -> Result<(), StorageError> {
-            Self::unsupported("put_ai_run")
-        }
-        async fn get_ai_run(&self, _: AiRunId) -> Result<Option<AiRun>, StorageError> {
-            Self::unsupported("get_ai_run")
-        }
-        async fn list_ai_runs(
-            &self,
-            _: Option<&str>,
-            _: Option<AiRunId>,
-            _: u32,
-        ) -> Result<Vec<AiRun>, StorageError> {
-            Self::unsupported("list_ai_runs")
-        }
-        async fn put_collection_budget(
-            &self,
-            _: &core_model::CollectionBudget,
-        ) -> Result<(), StorageError> {
-            Self::unsupported("put_collection_budget")
-        }
-        async fn get_collection_budget(
-            &self,
-            _: CollectionId,
-        ) -> Result<Option<core_model::CollectionBudget>, StorageError> {
-            Self::unsupported("get_collection_budget")
-        }
-        async fn try_consume_daily_request_budget(
-            &self,
-            _: CollectionId,
-            _: chrono::NaiveDate,
-            _: i64,
-            _: i64,
-        ) -> Result<storage_core::BudgetConsumption, StorageError> {
-            Self::unsupported("try_consume_daily_request_budget")
-        }
-        async fn try_consume_daily_ai_budget(
-            &self,
-            _: CollectionId,
-            _: chrono::NaiveDate,
-            _: i64,
-            _: i64,
-        ) -> Result<storage_core::BudgetConsumption, StorageError> {
-            Self::unsupported("try_consume_daily_ai_budget")
-        }
-        async fn get_daily_usage(
-            &self,
-            _: CollectionId,
-            _: chrono::NaiveDate,
-        ) -> Result<storage_core::DailyUsage, StorageError> {
-            Self::unsupported("get_daily_usage")
-        }
-        async fn list_daily_usage(
-            &self,
-            _: chrono::NaiveDate,
-            _: u32,
-        ) -> Result<Vec<storage_core::CollectionDailyUsage>, StorageError> {
-            Self::unsupported("list_daily_usage")
-        }
-        async fn put_merge_history(&self, _: &MergeHistory) -> Result<(), StorageError> {
-            Self::unsupported("put_merge_history")
-        }
-        async fn get_merge_history(
-            &self,
-            _: MergeHistoryId,
-        ) -> Result<Option<MergeHistory>, StorageError> {
-            Self::unsupported("get_merge_history")
-        }
-        async fn list_merge_history_by_entity(
-            &self,
-            _: EntityId,
-            _: u32,
-        ) -> Result<Vec<MergeHistory>, StorageError> {
-            Self::unsupported("list_merge_history_by_entity")
-        }
-        async fn put_failed_event(&self, _: &FailedEvent) -> Result<FailedEvent, StorageError> {
-            Self::unsupported("put_failed_event")
-        }
-        async fn get_failed_event(
-            &self,
-            _: FailedEventId,
-        ) -> Result<Option<FailedEvent>, StorageError> {
-            Self::unsupported("get_failed_event")
-        }
-        async fn list_failed_events(
-            &self,
-            _: Option<FailedEventId>,
-            _: u32,
-        ) -> Result<Vec<FailedEvent>, StorageError> {
-            Self::unsupported("list_failed_events")
-        }
-        async fn list_failed_events_filtered(
-            &self,
-            _: Option<&str>,
-            _: bool,
-            _: Option<FailedEventId>,
-            _: u32,
-        ) -> Result<Vec<FailedEvent>, StorageError> {
-            Self::unsupported("list_failed_events_filtered")
-        }
-        async fn mark_replayed(
-            &self,
-            _: FailedEventId,
-            _: chrono::DateTime<Utc>,
-        ) -> Result<bool, StorageError> {
-            Self::unsupported("mark_replayed")
-        }
-        async fn put_embedding(&self, _: &Embedding) -> Result<(), StorageError> {
-            Self::unsupported("put_embedding")
-        }
-        async fn find_embedding(
-            &self,
-            _: ObjectId,
-            _: EmbeddingTarget,
-            _: &str,
-            _: &str,
-        ) -> Result<Option<Embedding>, StorageError> {
-            Self::unsupported("find_embedding")
-        }
-        async fn list_embeddings_by_target(
-            &self,
-            _: ObjectId,
-            _: EmbeddingTarget,
-            _: u32,
-        ) -> Result<Vec<Embedding>, StorageError> {
-            Self::unsupported("list_embeddings_by_target")
-        }
     }
 
     #[tokio::test]
@@ -1659,5 +756,251 @@ mod tests {
         let resolver = GraphContextResolver::new(store, graph);
         let written = resolver.resolve(a_id).await.expect("resolve");
         assert!(written.is_empty(), "沒有鄰居應回空清單，實際 {written:?}");
+    }
+
+    // ---- ADR-018 M-c 第 2 步：名單方法接線、降級、指標 ----
+
+    use std::sync::Arc;
+
+    use core_observability::MetricsRegistry;
+    use storage_core::mock::MockReferenceListStore;
+    use storage_core::{
+        ReferenceAliasInput, ReferenceEntryInput, ReferenceListMeta, ReferenceListStore,
+        ReferenceVersionMeta,
+    };
+
+    use crate::reference_list::{ReferenceListConfig, check_reference_list};
+    use crate::reference_list_wiring::{
+        METRIC_REFERENCE_LIST_ERRORS, ReferenceListWiring, reference_list_metric_names,
+        stat_counters,
+    };
+    use crate::test_support::FailingLists;
+
+    /// 名稱保留原文、`normalized_name` 用生產端同一支函式算（名單方法兩個都要用）。
+    fn named(id: u128, entity_type: EntityType, name: &str) -> Entity {
+        let mut e = entity(Uuid::from_u128(id), entity_type, name);
+        e.normalized_name = core_model::normalize_person_or_org(name);
+        e
+    }
+
+    async fn attack_g0007() -> MockReferenceListStore {
+        let lists = MockReferenceListStore::new();
+        let report = lists
+            .import_version(
+                &ReferenceListMeta {
+                    name: "mitre-attack-enterprise".into(),
+                    source_url: "https://example.invalid/list".into(),
+                    license: "test".into(),
+                    attribution: "test".into(),
+                },
+                &ReferenceVersionMeta {
+                    version: "20.1".into(),
+                    fetched_at: ts(),
+                    source_sha256: "a".repeat(64),
+                    imported_by: "unit-test".into(),
+                },
+                &[ReferenceEntryInput {
+                    external_id: "G0007".into(),
+                    entity_type: EntityType::ThreatActor,
+                    canonical_name: "APT28".into(),
+                    aliases: ["APT28", "Fancy Bear", "Sofacy"]
+                        .iter()
+                        .map(|a| ReferenceAliasInput::new(a, None))
+                        .collect(),
+                }],
+            )
+            .await
+            .expect("匯入名單");
+        assert_eq!(report.entry_count, 1, "名單真的有種進去");
+        lists
+    }
+
+    fn wiring(store: impl ReferenceListStore + 'static, enabled: bool) -> ReferenceListWiring {
+        ReferenceListWiring {
+            store: Arc::new(store),
+            config: ReferenceListConfig {
+                enabled,
+                ..ReferenceListConfig::default()
+            },
+        }
+    }
+
+    fn metric(metrics: &MetricsRegistry, name: &str) -> Option<u64> {
+        let prefix = format!("{name} ");
+        metrics
+            .render_prometheus()
+            .lines()
+            .find_map(|l| l.strip_prefix(&prefix).map(|v| v.parse().expect("數字")))
+    }
+
+    fn reference_list_rows(store: &MemoryStore) -> Vec<ResolutionCandidate> {
+        let inner = store.inner.lock().expect("mutex");
+        inner
+            .candidates
+            .values()
+            .filter(|c| c.method == "reference_list")
+            .cloned()
+            .collect()
+    }
+
+    // 計畫 §8 案例 9。
+    #[tokio::test]
+    async fn reference_list_store_error_degrades_and_keeps_other_methods() {
+        let store = MemoryStore::new();
+        let person_id = Uuid::from_u128(0x1111);
+        let org_id = Uuid::from_u128(0x2222);
+        // Person 在預設 entity_types 內，所以名單段真的會去查（並撞到錯誤）。
+        store.seed(entity(person_id, EntityType::Person, "acme"));
+        store.seed(entity(org_id, EntityType::Organization, "acme"));
+        let metrics = MetricsRegistry::new();
+        let svc =
+            svc(store).with_reference_lists(wiring(FailingLists, true), Some(metrics.clone()));
+        assert!(svc.reference_list_enabled());
+
+        let written = svc
+            .resolve_entity(person_id)
+            .await
+            .expect("名單 store 出錯不可讓 resolve 失敗");
+        let methods: Vec<&str> = written.iter().map(|c| c.method.as_str()).collect();
+        assert_eq!(methods, ["normalized_name"], "其他方法的候選照常回傳");
+        assert_eq!(
+            svc.store.inner.lock().expect("mutex").candidates.len(),
+            1,
+            "也照常寫入"
+        );
+        assert_eq!(metric(&metrics, METRIC_REFERENCE_LIST_ERRORS), Some(1));
+        assert_eq!(
+            metric(&metrics, "osint_resolver_reference_list_runs_total"),
+            Some(0),
+            "出錯的那次沒有 stats 可記，runs 維持 0"
+        );
+
+        // 對照組：沒降級的話同一個錯誤會讓 check 回 Err——證明上面真的走到了錯誤路徑。
+        let person = svc.store.get_entity(person_id).await.unwrap().unwrap();
+        let direct = check_reference_list(
+            &svc.store,
+            &FailingLists,
+            &person,
+            &ReferenceListConfig::default(),
+        )
+        .await;
+        assert!(direct.is_err(), "FailingLists 應該讓 check 回 Err");
+    }
+
+    // 計畫 §8 案例 10（沒注入）。
+    #[tokio::test]
+    async fn reference_list_not_injected_is_noop() {
+        let apt28 = named(1, EntityType::ThreatActor, "APT28");
+        let bear = named(2, EntityType::ThreatActor, "Fancy Bear");
+        let store = MemoryStore::new();
+        store.seed(apt28.clone());
+        store.seed(bear);
+        let svc = svc(store);
+        assert!(!svc.reference_list_enabled());
+        let written = svc.resolve_entity(apt28.id).await.expect("resolve");
+        assert!(written.is_empty(), "{written:?}");
+        assert!(reference_list_rows(&svc.store).is_empty());
+    }
+
+    // 計畫 §8 案例 10（enabled=false）。
+    #[tokio::test]
+    async fn reference_list_disabled_is_noop_and_registers_no_metrics() {
+        let apt28 = named(1, EntityType::ThreatActor, "APT28");
+        let bear = named(2, EntityType::ThreatActor, "Fancy Bear");
+        let store = MemoryStore::new();
+        store.seed(apt28.clone());
+        store.seed(bear);
+        let metrics = MetricsRegistry::new();
+        // 名單裡明明配得到（見下一支測試），關掉後不可以有候選。
+        let svc = svc(store)
+            .with_reference_lists(wiring(attack_g0007().await, false), Some(metrics.clone()));
+        assert!(!svc.reference_list_enabled());
+        let written = svc.resolve_entity(apt28.id).await.expect("resolve");
+        assert!(written.is_empty(), "{written:?}");
+        assert!(reference_list_rows(&svc.store).is_empty());
+        let text = metrics.render_prometheus();
+        assert!(
+            !text.contains("osint_resolver_reference_list_"),
+            "停用時不登錄指標（/metrics 沒有這組名稱 = 沒接上或停用）：{text}"
+        );
+    }
+
+    // 計畫 §8 案例 11，外加「指標等於 ReferenceListStats」。
+    #[tokio::test]
+    async fn reference_list_both_directions_one_row_same_evidence_and_metrics_match_stats() {
+        let apt28 = named(1, EntityType::ThreatActor, "APT28");
+        let bear = named(2, EntityType::ThreatActor, "Fancy Bear");
+        let store = MemoryStore::new();
+        store.seed(apt28.clone());
+        store.seed(bear.clone());
+        let lists = attack_g0007().await;
+        let metrics = MetricsRegistry::new();
+        let svc =
+            svc(store).with_reference_lists(wiring(lists.clone(), true), Some(metrics.clone()));
+
+        // 接上後、還沒跑過：全部名稱都在而且是 0。
+        for name in reference_list_metric_names() {
+            assert_eq!(metric(&metrics, name), Some(0), "{name} 應預先登錄成 0");
+        }
+
+        let first = svc.resolve_entity(apt28.id).await.expect("第一次");
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].method, "reference_list");
+        assert_eq!(
+            (first[0].entity_a_id, first[0].entity_b_id),
+            (apt28.id, bear.id)
+        );
+        assert_eq!(first[0].score, crate::REFERENCE_LIST_SCORE);
+
+        // 指標 = 同一個輸入直接呼叫 check 拿到的 stats。
+        let expected =
+            check_reference_list(&svc.store, &lists, &apt28, &ReferenceListConfig::default())
+                .await
+                .expect("check")
+                .stats;
+        assert_eq!(expected.runs, 1);
+        assert_eq!(expected.candidates, 1);
+        assert!(expected.name_lookups > 0 && expected.list_lookups > 0);
+        for (name, n) in stat_counters(&expected) {
+            assert_eq!(metric(&metrics, name), Some(n), "{name}");
+        }
+        assert_eq!(metric(&metrics, METRIC_REFERENCE_LIST_ERRORS), Some(0));
+
+        // 從另一邊再跑：不是新寫入、仍只有一列、id 不變、evidence 相同。
+        let second = svc.resolve_entity(bear.id).await.expect("第二次");
+        assert!(second.is_empty(), "同一對同一方法不是新寫入：{second:?}");
+        let rows = reference_list_rows(&svc.store);
+        assert_eq!(rows.len(), 1, "兩邊各 resolve 一次只能有一列");
+        assert_eq!(rows[0].id, first[0].id);
+        assert_eq!(rows[0].evidence, first[0].evidence);
+        assert_eq!(
+            metric(&metrics, "osint_resolver_reference_list_runs_total"),
+            Some(2)
+        );
+        assert_eq!(
+            metric(&metrics, "osint_resolver_reference_list_candidates_total"),
+            Some(2),
+            "candidates_total 數的是組出的候選（含刷新），不是新寫入的列"
+        );
+    }
+
+    // 型別不在 entity_types 內：計 skipped_type、不查名單。
+    #[tokio::test]
+    async fn reference_list_skipped_type_is_counted() {
+        let store = MemoryStore::new();
+        let id = Uuid::from_u128(7);
+        store.seed(entity(id, EntityType::Domain, "example.org"));
+        let metrics = MetricsRegistry::new();
+        let svc = svc(store)
+            .with_reference_lists(wiring(attack_g0007().await, true), Some(metrics.clone()));
+        svc.resolve_entity(id).await.expect("resolve");
+        assert_eq!(
+            metric(&metrics, "osint_resolver_reference_list_skipped_type_total"),
+            Some(1)
+        );
+        assert_eq!(
+            metric(&metrics, "osint_resolver_reference_list_runs_total"),
+            Some(0)
+        );
     }
 }

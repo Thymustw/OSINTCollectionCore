@@ -103,6 +103,37 @@ drain 期間 `/health` 維持 200（liveness）、`/ready` 回 503（readiness�
 設定見 `[event_outbox]`。broker 連不上時郵差不啟動，gauge 不會更新，請看 API 啟動 log
 「Redpanda 未連上；event_outbox 列仍會寫入，但不啟動郵差」。
 
+### resolver 名單方法 metrics（ADR-018 M-c，2026-12-09）
+
+`osint-api` 與 `osint-stix-worker` 的 `/metrics` 各自輸出（兩個行程各算各的；`MetricsRegistry` 沒有 label，
+所以每個計數一個名稱）。共 **12 個**，都是 counter：
+
+| 名稱 | 意義 |
+|---|---|
+| `osint_resolver_reference_list_runs_total` | 真的查了名單的 resolve 次數。停用、實體已被合併、型別不在 `entity_types` 內都**不算** |
+| `osint_resolver_reference_list_entry_hits_total` | 被 resolve 的實體命中幾筆不同的名單 entry（過時版本不算） |
+| `osint_resolver_reference_list_candidates_total` | **組出**幾筆候選。⚠️ 含刷新既有列，不是新寫入的列數：同一對從兩邊各 resolve 一次是 2，候選表只有 1 列。整合測試實測四次 resolve 得 4，表裡 2 列 |
+| `osint_resolver_reference_list_ambiguous_total` | 其中幾筆是歧義候選（分數 0.45） |
+| `osint_resolver_reference_list_stale_skipped_total` | 因名單版本的 `key_normalizer` 過時而丟掉的命中數（同一次 resolve 內同一個 key 只算一次）。不為 0 → 照 `OPERATIONS.md`「名單比對」處理 |
+| `osint_resolver_reference_list_truncated_total` | 有任何一個上限生效的 resolve 次數（該次候選的 evidence 帶 `truncated=true`） |
+| `osint_resolver_reference_list_skipped_type_total` | 因型別不在 `entity_types` 內而跳過的次數 |
+| `osint_resolver_reference_list_skipped_merged_total` | 因實體已被合併而跳過的次數 |
+| `osint_resolver_reference_list_guard_rejected_total` | 用名單別名查到了實體，但它的名稱算出的 key 與別名的 key 不同而丟掉的次數。**不為 0 代表名單 key 與實體名稱的兩套正規化在某些名稱上分岔了**（或實體的 `name`／`normalized_name` 不一致），見 `name-lexicon.md` |
+| `osint_resolver_reference_list_name_lookups_total` | 成本：多打了幾次「用名稱找實體」的 canonical 查詢 |
+| `osint_resolver_reference_list_list_lookups_total` | 成本：多打了幾次名單查詢（同一次 resolve 內同一個 key 有快取） |
+| `osint_resolver_reference_list_errors_total` | 名單方法查詢出錯而被降級的 resolve 次數。該次 resolve 照樣回 200、其他方法的候選照常，**只有這個計數與 warn log 看得出來** |
+
+**這組指標有沒有出現本身就是訊號**（與上面「第一次觸發前不會出現」的 counter 不同：名單方法接上時會先全部登錄成 0）：
+
+| `/metrics` 上看到 | 意思 |
+|---|---|
+| 完全沒有 `osint_resolver_reference_list_` 開頭的名稱 | 名單方法**沒接上或被停用**（`[resolver.reference_list] enabled = false`，或 `entity_types` 寫錯被強制停用——看啟動 log 的 error） |
+| 有，而且 `runs_total` 是 0 | 接上了，但還沒有任何符合型別的實體被 resolve 過 |
+| `runs_total` > 0、`entry_hits_total` 是 0 | 查過了，實體名稱沒命中任何名單 entry（開發 DB 目前預期就是這樣，見 ADR-018「M-c 實際做法」的已知限制） |
+
+兩種狀態（沒有這組名稱／接上未跑時 12 個都是 0）都已由整合測試經 HTTP 驗證。
+設定見 `[resolver.reference_list]`；演算法與降級見 `docs/developer/resolver.md`「`reference_list`」。
+
 ### AI 閘道 metrics
 
 `osint-api` 與 `osint-stix-worker` 的 `/metrics` 另輸出（`MetricsRegistry`

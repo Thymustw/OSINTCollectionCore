@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use serde_json::{Map, Value, json};
 
 use core_model::enums::{EntityType, RelationshipType};
-use core_model::{Entity, Relationship as CoreRelationship};
+use core_model::{Entity, Relationship as CoreRelationship, normalize_person_or_org};
 
 use crate::id::StixId;
 use crate::types::{
@@ -363,8 +363,8 @@ fn mapped(
 /// 正規化規則照抄 `entity-worker`／`core-model` 既有慣例，不發明新規則：
 ///
 /// * Person／Organization（以及同為顯示名稱的 ThreatActor／Malware／Indicator／Product）：
-///   `entity-worker::extract::normalize_person_or_org`——空白壓成單一半形空格再
-///   `to_lowercase`。
+///   [`core_model::normalize_person_or_org`]（entity-worker 用同一支）——空白壓成
+///   單一半形空格再 `to_lowercase`。
 /// * Domain：`to_ascii_lowercase` + 去掉尾端 `.`（`extract.rs` `domain_item`）。
 /// * Ip：`IpAddr::parse` 成功後用 `Display`（IPv6 會壓縮、hex 轉小寫）；
 ///   解析失敗則保留原文，不丟這筆。
@@ -397,14 +397,6 @@ fn normalize_name(entity_type: EntityType, name: &str) -> String {
         EntityType::Vulnerability => name.to_ascii_uppercase(),
         EntityType::Hash => name.to_ascii_lowercase(),
     }
-}
-
-/// 抄自 `crates/entity-worker/src/extract.rs` 的 `normalize_person_or_org`。
-fn normalize_person_or_org(raw: &str) -> String {
-    raw.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 fn identity_from_entity(entity: &Entity, identity_class: IdentityClass) -> Identity {

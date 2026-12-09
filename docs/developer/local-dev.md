@@ -354,7 +354,10 @@ let pg = db.store().clone();             // 需要 DSN 的 guard 用 db.dsn()
 - ⚠️ 解構 Stack 時別用 `..` 丟掉 `_db`：`let Stack { pg, .. } = …` 會讓 DB 立刻被刪，
   後續查詢確定性失敗 `database "osint_test_…" does not exist`（2026-11-17 connector e2e 實際踩過）。
 - `DATABASE_URL` 只用來取得伺服器位址與帳號，主機必須是本機；`OSINT_TEST_KEEP_DB=1` 保留 DB 方便除錯。
-- 行程被砍時 Drop 不會跑；下一次 `create()` 清掃逾時 30 分鐘且無連線的 `osint_test_*`。手動檢查：
+- 行程被砍時 Drop 不會跑；下一次 `create()` 清掃逾時 30 分鐘且無連線的 `osint_test_*`。
+- **跑完測試要自己數一次有沒有殘留——測試全過不代表有刪乾淨。** 2026-12-09 實測：伺服器連線數滿（`max_connections = 50`）時
+  刪 DB 的管理連線被拒，`make test` 全過但留下 2 個 DB；`cargo test` 預設不顯示通過的測試的 stderr，要看
+  `docker logs osint-core-postgres-1 | grep 'too many clients'`。管理連線現在會重試（KNOWN_GAPS §39）。手動檢查：
   `docker exec osint-core-postgres-1 psql -U osint -d postgres -c "SELECT datname FROM pg_database WHERE datname LIKE 'osint_test_%'"`
   （模板 `osint_test_tpl_*` 留著是正常的，migration 改了會自動建新的；舊模板可手動 `DROP DATABASE`）。
 - ⚠️ **整套跑請用 `cargo nextest run --workspace`，它會讀 `.config/nextest.toml`**：所有整合測試

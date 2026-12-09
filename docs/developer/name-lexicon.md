@@ -1,8 +1,12 @@
 # `name-lexicon`：名稱正規化與名單比對（ADR-018 M-b）
 
 純函式庫、無 I/O。`crates/name-lexicon/src/lib.rs`。resolver 的名單方法（M-c）與 cooccurrence-worker 的段落比對
-（ADR-016 D9 M5）共用這一份；M-b 只接到 `storage_core::ReferenceAliasInput`（算 `normalized_key`），
-**還沒有接任何 worker**。
+（ADR-016 D9 M5）共用這一份。現況（2026-12-09，ADR-018 M-c）：
+
+- `storage_core::ReferenceAliasInput`（匯入時算 `normalized_key`，M-b）；
+- resolver 的 `reference_list` 方法用 `normalize_key`、`fold_for_scan` 與 `KEY_NORMALIZER_VERSION`
+  （`crates/resolver/src/reference_list.rs`），經 core-api 與 stix-worker 兩個行程執行；
+- `NameScanner`（段落比對）仍**沒有接任何服務**，等 ADR-016 D9 M5。
 
 ## 兩種正規化，刻意分開
 
@@ -27,11 +31,40 @@ ADR-016 D9 寫「只做一對一字元正規化、不用 NFKC」，理由是 NFK
 - `fold_for_scan` 保證的是**字元**（`char`）數不變，不是位元組數。offset 一律用字元計（同 `document_chunks.start_char`）。
 
 `KEY_NORMALIZER_VERSION`（目前 `name-lexicon-key/1+opencc-t2s/ferrous-opencc-0.4.0`）寫進
-`reference_list_versions.key_normalizer`。`normalize_key` 規則或 OpenCC 版本一改就要改這個字串並重新匯入名單，
-否則舊 key 與新查詢對不上而且**不報錯**。
+`reference_list_versions.key_normalizer`。`normalize_key` 規則或 OpenCC 版本一改就要改這個字串並讓名單的 key 用新規則重算，
+否則舊 key 與新查詢對不上。M-c 之後這件事不再是完全靜默的：resolver 會丟掉過時版本的命中並計
+`osint_resolver_reference_list_stale_skipped_total`，啟動時記 warn，`GET /api/v1/reference-lists` 回
+`key_normalizer_current=false`（見 `resolver.md`「名單版本過時」）。
 
-`init()`：載入 t2s 表，失敗回錯誤。osint-api 啟動時呼叫，失敗就不起來（同 `indexer::script::init` 的理由：
-沒有 t2s 時退回原文，繁體與簡體 key 會靜默分家）。
+⚠️ **「重新匯入」目前修不了同一個檔案**：同一份名單、同一個 sha256 再匯入會回 `unchanged`，什麼都不寫，key 不會重算
+（`docs/KNOWN_GAPS.md` §35）。這個版本字串到 2026-12-09 為止還沒變過，所以這條路還沒有人真的走過。
+
+`init()`：載入 t2s 表，失敗回錯誤。osint-api 與 osint-stix-worker 啟動時呼叫，失敗就不起來（同 `indexer::script::init`
+的理由）。t2s 表是第一次算 key 時才載入的；沒有先呼叫 `init()` 的話，載入失敗會讓 `normalize_key` 在 resolve 途中 **panic**。
+stix-worker 的這一行是 M-c 補的——它從 M-c 起才會算 key。
+
+## 與 Entity `normalized_name` 是兩套正規化（M-c）
+
+上表兩個函式之外，Entity 自己的 `normalized_name` 用的是第三支：`core_model::normalize_person_or_org`
+（空白壓成一格、小寫；**不轉繁簡、不刪標點**）。所以：
+
+| 原文 | `normalize_key` | `normalize_person_or_org` |
+|---|---|---|
+| `Fancy Bear` | `fancybear` | `fancy bear` |
+| `國家發展委員會` | `国家发展委员会` | `國家發展委員會` |
+
+名單 key **不能**直接拿去查 `entities.normalized_name`。resolver 的做法是把名單別名的**原文**過
+`normalize_person_or_org`（另加一組先過 `fold_for_scan` 的寫法）去查 Entity，查到之後再做一次防呆檢查：
+`normalize_key(Entity 的 name)` 必須等於該別名的 `normalized_key`，不等就丟掉該筆並計
+`osint_resolver_reference_list_guard_rejected_total`。
+
+這個防呆檢查的前提是「別名原文的兩種查詢寫法，算出的 key 都等於別名自己的 key」。它**只在 11 個樣本上測過**
+（resolver 的 `lookup_names_keep_the_alias_key`，樣本如 `國家發展委員會`、`ＡＰＴ２８`、含全形空白的 `Fancy　Bear`、
+`TWCERT/CC`、`İstanbul Group`、`乾坤科技`、`頭髮與發展研究院`、`APT 28`），不是對所有字串的證明——上面說的「兩個函式 t2s 粒度不同」正是它可能不成立的地方。
+不成立時的後果是**少配一筆**（計數可見），不會誤配。`guard_rejected` 不為 0 就該回頭看是哪個名稱。
+
+`fold_for_scan` 只有繁轉簡、沒有簡轉繁：繁體別名找得到簡體命名的 Entity，反方向沒有對應寫法
+（`docs/KNOWN_GAPS.md` §37）。
 
 ## 拉丁字邊界
 

@@ -88,6 +88,9 @@ async fn run() -> Result<(), String> {
         ParsedArgs::Run => {}
     }
 
+    // resolver 的名單方法（ADR-018 M-c）靠 t2s 算 key；載入失敗時 normalize_key 會 panic，
+    // 所以在這裡先載入、失敗就不要起來（同 core-api 的做法）。
+    name_lexicon::init().map_err(|err| err.to_string())?;
     let cfg = AppConfig::load().map_err(|err| err.to_string())?;
 
     let dsn = cfg
@@ -158,6 +161,24 @@ async fn run() -> Result<(), String> {
         eligible_methods: auto_section.eligible_methods.clone(),
     };
 
+    // ADR-018 M-c：與 core-api 讀同一段設定、走同一支檢查（設定有誤 → 記 error 並強制停用）。
+    let reference_lists: resolver::SharedReferenceListStore = Arc::new(store.clone());
+    let rl = &cfg.resolver.reference_list;
+    let reference_list_config = resolver::assemble_reference_list_config(
+        &resolver::ReferenceListSettings {
+            enabled: rl.enabled,
+            entity_types: rl.entity_types.clone(),
+            max_keys_per_entity: rl.max_keys_per_entity,
+            max_entries_per_key: rl.max_entries_per_key,
+            max_entries_total: rl.max_entries_total,
+            max_name_lookups: rl.max_name_lookups,
+            max_candidates: rl.max_candidates,
+        },
+        "stix-worker",
+    );
+    // active 版本的 key 規則過時 → warn；查詢失敗也只記 warn，不擋啟動。
+    resolver::warn_stale_reference_lists(&*reference_lists, "stix-worker").await;
+
     let service = StixWorker::new(
         store.clone(),
         objects.clone(),
@@ -170,6 +191,10 @@ async fn run() -> Result<(), String> {
             max_export_objects: cfg.stix.max_objects,
             max_auto_merges_per_resolve: auto_section.max_auto_merges_per_resolve,
             auto_approval: auto_config,
+            reference_lists: Some(resolver::ReferenceListWiring {
+                store: reference_lists,
+                config: reference_list_config,
+            }),
         },
     );
 

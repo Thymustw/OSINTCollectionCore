@@ -235,6 +235,29 @@ async fn admin_import_unchanged_list_activate_and_audit() {
     );
     assert_eq!(list["active_version"]["version"], "20.1");
     assert_eq!(list["version_count"], 2);
+    // ADR-018 M-c：新增欄位；剛匯入的版本一定是目前的 key 規則。既有欄位維持原形狀。
+    assert_eq!(list["key_normalizer_current"], true, "{list}");
+    assert_eq!(
+        list["active_version"]["key_normalizer"],
+        name_lexicon::KEY_NORMALIZER_VERSION
+    );
+    let mut keys: Vec<&str> = list
+        .as_object()
+        .expect("物件")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "active_version",
+            "key_normalizer_current",
+            "list",
+            "version_count"
+        ],
+        "只多一個欄位，其餘不變"
+    );
 
     // 5. 回退到 20.0。
     let (status, body) = send(

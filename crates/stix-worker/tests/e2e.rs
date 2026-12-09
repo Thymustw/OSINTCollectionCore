@@ -89,11 +89,12 @@ type TestWorker = StixWorker<
 >;
 
 fn worker(stack: &Stack) -> TestWorker {
-    worker_with(stack, disabled_auto(), 3, 10_000)
+    // 既有案例不驗名單方法：不注入，resolve 行為與 ADR-018 M-c 之前相同。
+    worker_with(stack, disabled_auto(), 3, 10_000, None)
 }
 
 fn worker_with_max_export(stack: &Stack, max_export_objects: usize) -> TestWorker {
-    worker_with(stack, disabled_auto(), 3, max_export_objects)
+    worker_with(stack, disabled_auto(), 3, max_export_objects, None)
 }
 
 fn worker_with(
@@ -101,6 +102,26 @@ fn worker_with(
     auto: AutoApprovalConfig,
     max_merges: u32,
     max_export_objects: usize,
+    reference_lists: Option<resolver::ReferenceListWiring>,
+) -> TestWorker {
+    worker_with_metrics(
+        stack,
+        auto,
+        max_merges,
+        max_export_objects,
+        reference_lists,
+        MetricsRegistry::new(),
+    )
+}
+
+/// 同 [`worker_with`]，但 registry 由呼叫端給——要斷言指標的測試留一份 clone。
+fn worker_with_metrics(
+    stack: &Stack,
+    auto: AutoApprovalConfig,
+    max_merges: u32,
+    max_export_objects: usize,
+    reference_lists: Option<resolver::ReferenceListWiring>,
+    metrics: MetricsRegistry,
 ) -> TestWorker {
     StixWorker::new(
         stack.pg.clone(),
@@ -108,12 +129,13 @@ fn worker_with(
         MockEmbeddingProvider::unsupported(),
         ai_gateway::MockLlmProvider::always_same_entity(true),
         None,
-        MetricsRegistry::new(),
+        metrics,
         StixWorkerOptions {
             max_objects_per_tx: 10_000,
             max_export_objects,
             max_auto_merges_per_resolve: max_merges,
             auto_approval: auto,
+            reference_lists,
         },
     )
 }
@@ -681,7 +703,7 @@ async fn alias_auto_approval_merges_preseeded_pair() {
         }]
     });
     let seeded = seed_import(&stack, &source, &connector, &bundle).await;
-    let service = worker_with(&stack, alias_auto(), 3, 10_000);
+    let service = worker_with(&stack, alias_auto(), 3, 10_000, None);
     let jobs = jobs(&stack);
     let outcome = service
         .process_dispatched_job(&jobs, &dispatch_payload(&seeded.job))
@@ -1070,5 +1092,181 @@ async fn service_process(stack: &Stack, job: &Job) {
     assert!(
         matches!(outcome, JobDispatchOutcome::Completed { .. }),
         "{outcome:?}"
+    );
+}
+
+// ---------------------------------------------------------------- ADR-018 M-c：名單方法
+
+/// 兩個 threat-actor（`APT28`、`Fancy Bear`）的 bundle。名稱不加 run 專屬字尾：
+/// 名單方法比的是名稱原文，而且每支測試各用一個一次性 DB，不會撞到別人的列。
+fn apt28_and_fancy_bear_bundle() -> Value {
+    let objects: Vec<Value> = ["APT28", "Fancy Bear"]
+        .iter()
+        .map(|name| {
+            json!({
+                "type": "threat-actor",
+                "spec_version": "2.1",
+                "id": format!("threat-actor--{}", Uuid::now_v7()),
+                "name": name,
+            })
+        })
+        .collect();
+    json!({
+        "type": "bundle",
+        "id": format!("bundle--{}", Uuid::now_v7()),
+        "objects": objects,
+    })
+}
+
+/// 直接用 store 匯入一份只有 G0007 的名單（APT28／Fancy Bear／Sofacy）。
+async fn import_g0007_list(pg: &PostgresCanonicalStore) {
+    use storage_core::ReferenceListStore;
+    let report = pg
+        .import_version(
+            &storage_core::ReferenceListMeta {
+                name: "mitre-attack-enterprise".into(),
+                source_url: "https://example.invalid/enterprise-attack.json".into(),
+                license: "https://example.invalid/terms".into(),
+                attribution: "© e2e fixture. Not real ATT&CK data.".into(),
+            },
+            &storage_core::ReferenceVersionMeta {
+                version: "stix-e2e-18.0".into(),
+                fetched_at: Utc::now(),
+                source_sha256: "5".repeat(64),
+                imported_by: "stix-worker-e2e".into(),
+            },
+            &[storage_core::ReferenceEntryInput {
+                external_id: "G0007".into(),
+                entity_type: EntityType::ThreatActor,
+                canonical_name: "APT28".into(),
+                aliases: ["APT28", "Fancy Bear", "Sofacy"]
+                    .iter()
+                    .map(|a| storage_core::ReferenceAliasInput::new(a, Some("en")))
+                    .collect(),
+            }],
+        )
+        .await
+        .expect("匯入名單");
+    assert!(report.active, "{report:?}");
+    assert_eq!(report.entry_count, 1);
+}
+
+/// 名單方法的指標值；沒登錄回 `None`。名稱從 `resolver::reference_list_metric_names()` 取。
+fn reference_list_metric(metrics: &MetricsRegistry, stat: &str) -> Option<u64> {
+    let suffix = format!("_reference_list_{stat}_total");
+    let names = resolver::reference_list_metric_names();
+    let name = names
+        .iter()
+        .find(|n| n.ends_with(&suffix))
+        .unwrap_or_else(|| panic!("reference_list_metric_names() 裡沒有 `{stat}`：{names:?}"));
+    let prefix = format!("{name} ");
+    metrics
+        .render_prometheus()
+        .lines()
+        .find_map(|l| l.strip_prefix(&prefix).map(|v| v.parse().expect("整數")))
+}
+
+/// 匯入 bundle 並回傳目前 DB 裡 method=`reference_list` 的 Pending 候選。
+async fn import_bundle_and_list_reference_candidates(
+    stack: &Stack,
+    service: &TestWorker,
+) -> Vec<core_model::ResolutionCandidate> {
+    let source = seed_source(&stack.pg).await;
+    let connector = seed_connector(&stack.pg, &source).await;
+    let seeded = seed_import(stack, &source, &connector, &apt28_and_fancy_bear_bundle()).await;
+    let jobs = jobs(stack);
+    let outcome = service
+        .process_dispatched_job(&jobs, &dispatch_payload(&seeded.job))
+        .await;
+    // 先清 S3 再斷言：斷言失敗也不留 key。
+    cleanup_s3(stack, &seeded.storage_path).await;
+    assert_eq!(
+        outcome,
+        JobDispatchOutcome::Completed {
+            job_id: seeded.job.id
+        }
+    );
+    stack
+        .pg
+        .list_resolution_candidates(
+            Some(core_model::ResolutionStatus::Pending),
+            Some(core_model::METHOD_REFERENCE_LIST),
+            None,
+            100,
+        )
+        .await
+        .expect("列出名單候選")
+}
+
+/// stix-worker 的組裝真的接上名單方法：先有名單，再匯入含 `APT28` 與 `Fancy Bear` 的 bundle
+/// → 匯入後的 resolve 產生一筆 `reference_list` Pending 候選，指標記在 worker 的 registry。
+/// 同一份名單與 bundle 在**不注入**時沒有候選（對照組）。
+#[tokio::test]
+async fn import_with_reference_list_wired_produces_reference_list_candidate() {
+    // ---- 注入 ----
+    let stack = connect_stack().await;
+    import_g0007_list(&stack.pg).await;
+    let metrics = MetricsRegistry::new();
+    let lists: resolver::SharedReferenceListStore = std::sync::Arc::new(stack.pg.clone());
+    let service = worker_with_metrics(
+        &stack,
+        disabled_auto(),
+        3,
+        10_000,
+        Some(resolver::ReferenceListWiring {
+            store: lists,
+            config: resolver::ReferenceListConfig::default(),
+        }),
+        metrics.clone(),
+    );
+    let candidates = import_bundle_and_list_reference_candidates(&stack, &service).await;
+
+    let apt28 = require_entity(&stack.pg, EntityType::ThreatActor, "APT28").await;
+    let bear = require_entity(&stack.pg, EntityType::ThreatActor, "Fancy Bear").await;
+    assert_eq!(
+        candidates.len(),
+        1,
+        "兩個 actor 各 resolve 一次，同一對只有一列：{candidates:?}"
+    );
+    let candidate = &candidates[0];
+    let pair = core_model::ResolutionCandidate::ordered_pair(apt28.id, bear.id);
+    assert_eq!((candidate.entity_a_id, candidate.entity_b_id), pair);
+    assert_eq!(candidate.score, resolver::REFERENCE_LIST_SCORE);
+    assert_eq!(candidate.evidence["schema"], "resolution-evidence/v1");
+    assert_eq!(candidate.evidence["ambiguous"], false);
+    assert_eq!(
+        candidate.evidence["hits"][0]["list"],
+        "mitre-attack-enterprise"
+    );
+    assert_eq!(candidate.evidence["hits"][0]["entry_external_id"], "G0007");
+    // 自動核准關著：兩邊都沒被合併。
+    assert!(apt28.merged_into.is_none() && bear.merged_into.is_none());
+
+    assert_eq!(
+        reference_list_metric(&metrics, "runs"),
+        Some(2),
+        "bundle 寫了兩個 Entity，各查一次名單"
+    );
+    assert_eq!(reference_list_metric(&metrics, "candidates"), Some(2));
+    assert_eq!(reference_list_metric(&metrics, "ambiguous"), Some(0));
+    assert_eq!(reference_list_metric(&metrics, "stale_skipped"), Some(0));
+    assert_eq!(reference_list_metric(&metrics, "errors"), Some(0));
+
+    // ---- 對照組：同樣的名單與 bundle，不注入 ----
+    let stack = connect_stack().await;
+    import_g0007_list(&stack.pg).await;
+    let metrics = MetricsRegistry::new();
+    let service = worker_with_metrics(&stack, disabled_auto(), 3, 10_000, None, metrics.clone());
+    let candidates = import_bundle_and_list_reference_candidates(&stack, &service).await;
+    require_entity(&stack.pg, EntityType::ThreatActor, "APT28").await;
+    require_entity(&stack.pg, EntityType::ThreatActor, "Fancy Bear").await;
+    assert!(
+        candidates.is_empty(),
+        "不注入時不該有名單候選：{candidates:?}"
+    );
+    assert_eq!(
+        reference_list_metric(&metrics, "runs"),
+        None,
+        "不注入時不登錄名單指標"
     );
 }

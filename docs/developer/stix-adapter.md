@@ -52,7 +52,7 @@ core-api                HTTP 入口：POST /api/v1/import/stix、POST /api/v1/ex
 
 | EntityType | 正規化規則 |
 |---|---|
-| Person／Organization／ThreatActor／Malware／Indicator／Account／Hostname／Software／Product／Repository／Location | `entity-worker::normalize_person_or_org`（空白壓成單一半形空格＋`to_lowercase`） |
+| Person／Organization／ThreatActor／Malware／Indicator／Account／Hostname／Software／Product／Repository／Location | `core_model::normalize_person_or_org`（空白壓成單一半形空格＋`to_lowercase`；2026-12-09 從 entity-worker 搬到 core-model，entity-worker、stix-adapter 與 resolver 的名單方法共用同一支） |
 | Domain／Email | `to_ascii_lowercase` ＋ 去尾端 `.` |
 | Ip | `IpAddr` parse 後 `Display`；解析失敗保留原文 |
 | Url | `core_model::url_norm::canonicalize` |

@@ -8,7 +8,9 @@
 //! `ResolverService` 在 API 組裝時注入的是
 //! [`MockEmbeddingProvider::unsupported`]：`semantic_similarity` **誠實回空**，
 //! 不是假造相似度。等 ml-commons adapter 接上才會補齊。目前會真的產生候選的
-//! 方法是 `normalized_name`／`alias`／`domain`／`account_handle`。
+//! 方法是 `normalized_name`／`alias`／`domain`／`account_handle`，以及
+//! `reference_list`（ADR-018 M-c）——後者要 `[resolver.reference_list] enabled = true`
+//! （預設）而且名單已匯入才有東西可配；它查詢出錯時降級，不讓這條路由失敗。
 //!
 //! `graph_context` 走獨立路由 `POST /entities/{id}/resolve/graph-context`，
 //! 由 [`GraphContextResolver`] 處理。Neo4j 沒接上只有那條路由回 503，

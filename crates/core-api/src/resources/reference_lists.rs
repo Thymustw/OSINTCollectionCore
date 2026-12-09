@@ -85,7 +85,30 @@ pub struct ActivateBody {
 /// `GET /reference-lists` 的回應。
 #[derive(Debug, Serialize)]
 pub struct ReferenceListsResponse {
-    pub lists: Vec<ReferenceListInfo>,
+    pub lists: Vec<ReferenceListBody>,
+}
+
+/// 一份名單。[`ReferenceListInfo`] 的欄位攤平在同一層（`list`／`active_version`／`version_count`，
+/// 與 ADR-018 M-b 的形狀相同），另加 `key_normalizer_current`（M-c 新增，只增不改）。
+#[derive(Debug, Serialize)]
+pub struct ReferenceListBody {
+    #[serde(flatten)]
+    pub info: ReferenceListInfo,
+    /// active 版本的 key 是不是用**目前**的規則（`name_lexicon::KEY_NORMALIZER_VERSION`）算的。
+    ///
+    /// `false` = 這份名單現在**不會**產生 `reference_list` 候選：規則過時（命中會被丟掉、
+    /// 該中的也可能中不到），或根本沒有 active 版本（此時 `active_version` 是 `null`）。
+    pub key_normalizer_current: bool,
+}
+
+impl From<ReferenceListInfo> for ReferenceListBody {
+    fn from(info: ReferenceListInfo) -> Self {
+        let key_normalizer_current = resolver::reference_list_key_normalizer_current(&info);
+        Self {
+            info,
+            key_normalizer_current,
+        }
+    }
 }
 
 fn reference_lists(state: &AppState) -> Result<&SharedReferenceLists, ApiError> {
@@ -342,7 +365,8 @@ pub async fn activate_version(
     result.map(Json)
 }
 
-/// `GET /api/v1/reference-lists`（viewer 以上）：名單、active 版本、筆數、授權與顯名全文。
+/// `GET /api/v1/reference-lists`（viewer 以上）：名單、active 版本、筆數、授權與顯名全文，
+/// 以及 `key_normalizer_current`（這份名單現在能不能拿來配對）。
 pub async fn list_reference_lists(
     State(state): State<AppState>,
     principal: Principal,
@@ -350,7 +374,12 @@ pub async fn list_reference_lists(
     principal.role.require(Permission::Read)?;
     let store = reference_lists(&state)?;
     Ok(Json(ReferenceListsResponse {
-        lists: store.list_reference_lists().await?,
+        lists: store
+            .list_reference_lists()
+            .await?
+            .into_iter()
+            .map(ReferenceListBody::from)
+            .collect(),
     }))
 }
 

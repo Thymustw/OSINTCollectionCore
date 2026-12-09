@@ -315,11 +315,40 @@ async fn database_exists(conn: &mut PgConnection, name: &str) -> Result<bool, St
         .map_err(|err| db_err("查 pg_database", err))
 }
 
+/// PostgreSQL 的 `too_many_connections`（「sorry, too many clients already」）。
+const SQLSTATE_TOO_MANY_CONNECTIONS: &str = "53300";
+/// 連線數已滿時最多等多久。其他測試跑完就會釋放連線，所以這是暫時性錯誤。
+const ADMIN_CONNECT_RETRY_FOR: Duration = Duration::from_secs(20);
+const ADMIN_CONNECT_RETRY_INITIAL: Duration = Duration::from_millis(50);
+const ADMIN_CONNECT_RETRY_MAX: Duration = Duration::from_secs(1);
+
+/// 連到 `postgres` 維護 DB。建立、刪除、建模板都走這裡。
+///
+/// 只在伺服器回 `too_many_connections` 時退避重試，其餘錯誤（認證、主機不通）立刻回報。
+/// 2026-12-09 實測：一支測試檔 38 個測試平行跑、每個一次性 DB 的 pool 上限 5、伺服器
+/// `max_connections = 50`，刪 DB 的這條連線偶爾被拒（三輪一次），那個 DB 就留在伺服器上、
+/// 要等 30 分鐘後的清掃才消失——而測試本身照樣通過，只有 PG log 與 stderr 看得出來。
 async fn admin_connect(admin: &PgConnectOptions) -> Result<PgConnection, StorageError> {
-    admin
-        .connect()
-        .await
-        .map_err(|err| db_err("連管理 DB `postgres`", err))
+    let started = std::time::Instant::now();
+    let mut delay = ADMIN_CONNECT_RETRY_INITIAL;
+    loop {
+        match admin.connect().await {
+            Ok(conn) => return Ok(conn),
+            Err(err)
+                if is_too_many_connections(&err) && started.elapsed() < ADMIN_CONNECT_RETRY_FOR =>
+            {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(ADMIN_CONNECT_RETRY_MAX);
+            }
+            Err(err) => return Err(db_err("連管理 DB `postgres`", err)),
+        }
+    }
+}
+
+fn is_too_many_connections(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code == SQLSTATE_TOO_MANY_CONNECTIONS)
 }
 
 fn config(message: impl Into<String>) -> StorageError {

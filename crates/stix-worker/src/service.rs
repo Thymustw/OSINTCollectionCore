@@ -102,6 +102,11 @@ pub struct StixWorkerOptions {
     /// 整個 bundle 共用的自動合併上限，來自 `[auto_approval].max_auto_merges_per_resolve`。
     pub max_auto_merges_per_resolve: u32,
     pub auto_approval: AutoApprovalConfig,
+    /// resolver 的名單方法（ADR-018 M-c）。`None` = 不注入，resolve 不查名單
+    /// （沒有名單 store 的組裝路徑、或不想讓名單進入的測試）。
+    /// 有值時 `config` 應來自 `resolver::assemble_reference_list_config`；
+    /// 指標記在傳給 [`StixWorker::new`] 的那份 `MetricsRegistry`。
+    pub reference_lists: Option<resolver::ReferenceListWiring>,
 }
 
 /// 生產用 stix-worker。泛型是為了測試能注入 mock embedder／LLM 與真實 S3。
@@ -140,7 +145,10 @@ where
         metrics: MetricsRegistry,
         options: StixWorkerOptions,
     ) -> Self {
-        let resolver = ResolverService::new(store.clone(), embedder);
+        let mut resolver = ResolverService::new(store.clone(), embedder);
+        if let Some(wiring) = options.reference_lists {
+            resolver = resolver.with_reference_lists(wiring, Some(metrics.clone()));
+        }
         let auto_approval =
             AutoApprovalEvaluator::new(store.clone(), producer.clone(), llm, options.auto_approval);
         Self {

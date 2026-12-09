@@ -24,8 +24,9 @@ SPEC §6 列了十種方法（`core_model::RESOLUTION_METHODS` 是拼法來源�
 | `email`／`external_id` | **刻意不做** | 訊號已被 `exact_identifier` 寫入衝突機制蓋掉（entity-worker 寫 `email`／`cve` namespace 時，UNIQUE 撞號會直接觸發 `exact_identifier` 候選）。批次掃描版本會是跟舊版 `check_domain` 一樣的結構性死碼 |
 | `semantic_similarity` | **已實作**；`resolve_entity` 仍聚合，另有獨立入口 `resolve_semantic_similarity` | 暴力 cosine，只適合驗證 plumbing；門檻 `SEMANTIC_SIMILARITY_THRESHOLD`。獨立入口預留給 Phase 3 接 ml-commons |
 | `graph_context` | **已實作，獨立成 `GraphContextResolver`** | 只依賴 `GraphStore`，不查 Entity 本體；門檻 `GRAPH_CONTEXT_THRESHOLD`。不進 `resolve_entity`，避免 Neo4j 斷線拖累另外幾個方法 |
+| `reference_list` | **已實作，接進 `resolve_entity` 聚合（要注入才跑）**（ADR-018 M-c，2026-12-09） | 不在 SPEC §6 十種之內，是 ADR-018 多段方法的第 1 段。兩個同型別 Entity 在本機參考名單裡對到同一筆 entry；分數 0.80／歧義 0.45。見下方「`reference_list`」 |
 
-`resolve_entity` 只聚合五個只需要 Postgres 的方法。`graph_context` 走獨立的 `GraphContextResolver`／獨立 endpoint。`semantic_similarity` 雖然還在 `ResolverService` 上，但也有獨立呼叫 `resolve_semantic_similarity`；Phase 3 接 ml-commons 時若也需要解耦合，可以比照 `GraphContextResolver` 再抽一次。
+`resolve_entity` 聚合五個只需要 Postgres 的既有方法，外加有接上才跑的 `reference_list`。`graph_context` 走獨立的 `GraphContextResolver`／獨立 endpoint。`semantic_similarity` 雖然還在 `ResolverService` 上，但也有獨立呼叫 `resolve_semantic_similarity`；Phase 3 接 ml-commons 時若也需要解耦合，可以比照 `GraphContextResolver` 再抽一次。
 
 ## HTTP API
 
@@ -47,6 +48,8 @@ Neo4j 沒接上時這個欄位是 `None`，**只有**
 `normalized_name`／`alias`／`domain`／`account_handle`。
 `semantic_similarity` 在 API 組裝路徑上仍因 mock embedder 而誠實回空。
 這不是 workaround，是已知限制——等 ml-commons adapter 接上才會補齊。
+`reference_list` 在 `[resolver.reference_list] enabled = true`（預設）時也會產生候選，
+前提是名單已匯入、而且有同型別的 Entity 名稱對得上（見下方「`reference_list`」的限制）。
 
 | 方法 | 路徑 | 角色 | 成功碼 |
 |---|---|---|---|
@@ -66,14 +69,16 @@ Entity 不存在回 404。成功與失敗都寫稽核
 ```text
 ResolverService<S: RelationalStore, E: EmbeddingProvider>
   new(store, embedder)
+  with_reference_lists(ReferenceListWiring { store, config }, Option<MetricsRegistry>) -> Self
+  reference_list_enabled() -> bool
   resolve_entity(entity_id) -> Result<Vec<ResolutionCandidate>, ResolverError>
   resolve_semantic_similarity(entity_id) -> Result<Vec<ResolutionCandidate>, ResolverError>
   check_normalized_name(entity) -> Result<Vec<ResolutionCandidate>, ResolverError>
 ```
 
 - `resolve_entity` 先 `get_entity`。找不到回 `ResolverError::EntityNotFound`，不 panic。
-- 聚合順序：`normalized_name` → `alias` → `domain` → `semantic_similarity` → `account_handle`。
-  **不含** `graph_context`（見下方 `GraphContextResolver`）。
+- 聚合順序：`normalized_name` → `alias` → `domain` → `semantic_similarity` → `account_handle`
+  → `reference_list`（有接上才跑）。**不含** `graph_context`（見下方 `GraphContextResolver`）。
 - 組好的 candidate 經 `persist_candidate` 寫入，底層是
   `upsert_resolution_candidate`（依 `(a, b, method)` upsert，ADR-018 M-a），回
   `PersistOutcome`：
@@ -85,9 +90,10 @@ ResolverService<S: RelationalStore, E: EmbeddingProvider>
   HTTP 回應只含 `Inserted`（維持「這次新寫入」的契約）。
   ADR-018 之前這裡用 `put_resolution_candidate`（`ON CONFLICT (id)`），每次新 id，
   重跑必撞 `(a,b,method)` UNIQUE 回 `Conflict` 被吞掉，score／evidence 永遠不更新。
-  現在 `Conflict` **不再吞**，所有 storage 錯誤用 `?` 往上傳播。
+  現在 `Conflict` **不再吞**，所有 storage 錯誤用 `?` 往上傳播——**唯一的例外是
+  `reference_list` 的查詢**：它出錯時降級（見下方「`reference_list`」），候選寫入的錯誤仍照常傳播。
 - `check_normalized_name`／`check_alias`／`check_domain`／`check_semantic_similarity`／
-  `check_graph_context`／`check_account_handle` **不寫 store**，只組候選；寫入由
+  `check_graph_context`／`check_account_handle`／`check_reference_list` **不寫 store**，只組候選；寫入由
   `resolve_entity`／`resolve_semantic_similarity`／`GraphContextResolver::resolve`
   經共用的 `persist_candidate` 負責。
 - `resolve_semantic_similarity` 是獨立入口：先 `get_entity`（找不到同樣回
@@ -377,6 +383,209 @@ A 的 `|N(A)|`，`entity_b_neighbor_count` 是候選 C 的 `|N(C)|`——**不**
 單元測試用 `storage_core::mock::MockGraphStore`，不打真實 Neo4j。真實遍歷效能
 與 mock 行為是否一致，要等 Phase 2 的 `storage-neo4j` adapter。
 
+## `reference_list`（ADR-018 M-c，2026-12-09）
+
+```text
+check_reference_list(store, lists, entity, cfg) -> Result<ReferenceListOutcome, ResolverError>
+  ReferenceListOutcome { candidates: Vec<ResolutionCandidate>, stats: ReferenceListStats }
+```
+
+兩個**同型別**的 Entity 若在同一份名單裡對到同一筆 entry（例如 ATT&CK `G0007` 同時列了 `APT28` 與
+`Fancy Bear`），就組一筆 Pending 候選。程式在 `crates/resolver/src/reference_list.rs`（配對）與
+`reference_list_wiring.rs`（組裝端：設定檢查、指標、過時檢查）。和其他 check 一樣**不寫 candidate 表**，
+也**不碰指標**：回傳的 `ReferenceListStats` 帶齊計數，由 `resolve_entity` 加到指標上。
+
+### 為什麼分兩個方向查
+
+名單 key 與 Entity 的 `normalized_name` 是兩套正規化：
+
+| | 函式 | 規則 |
+|---|---|---|
+| 名單 key | `name_lexicon::normalize_key` | t2s、全形轉半形、小寫、只留字母數字 |
+| Entity `normalized_name` | `core_model::normalize_person_or_org` | 空白壓成一格、小寫；不轉繁簡、不刪標點 |
+
+所以不能拿名單 key 直接查 `entities.normalized_name`。ADR-018 Q-c1 裁決 M-c 不替 Entity 加 key 索引
+（不加 migration、不加新 storage 方法），做法因此是：
+
+1. **跳過**：`cfg.enabled = false` → 回空；Entity 已被合併 → 回空、計 `skipped_merged`；
+   型別不在 `cfg.entity_types` 內 → 回空、計 `skipped_type`。這三種 `runs` 都是 0。
+2. **自己這一側**：本名＋`list_entity_aliases_by_entity` 的別名，各算 `normalize_key`；去空、去超過 512 字元的、
+   去重，最多 `max_keys_per_entity` 個。每個 key 呼叫
+   `find_entries_by_normalized_key(key, Some(entity.entity_type), max_entries_per_key)`
+   （同一次呼叫內依 key 快取）。不同的 entry 最多留 `max_entries_total` 筆。
+3. **找另一個 Entity**：對每筆命中 entry 的每個別名**原文**，產生一或兩個查詢名稱——
+   `normalize_person_or_org(原文)`，以及 `normalize_person_or_org(fold_for_scan(原文))`（兩者相同時只留一個）。
+   去重、扣掉自己的 `normalized_name`，逐一 `find_entity_by_normalized_name(entity.entity_type, 名稱)`，
+   最多 `max_name_lookups` 次。丟掉自己、已合併的、型別不同的。
+4. **防呆檢查**：查到的 Entity，`normalize_key(它的 name)` 必須等於該別名的 `normalized_key`；
+   不等就丟掉、計 `guard_rejected`、記 debug。不等代表兩套正規化在這個名稱上分岔了（或 `name` 與
+   `normalized_name` 兩欄不一致的髒資料），不拿來當證據。
+5. **對象那一側也查名單**：對每個對象（依 id 升序取前 `max_candidates` 個）重做第 2 步，取兩邊**共同的 entry**
+   （用 entry id 比）。沒有共同 entry 就不組候選——兩個名稱各自命中名單但對到不同 entry，不算同一個對象。
+6. **組候選**：同一對的所有命中合成一筆。
+
+### 分數與歧義
+
+| 情況 | score | 常數 |
+|---|---|---|
+| 至少一筆命中裡，雙方的 key 在該名單都只對到同一筆 entry | 0.80 | `REFERENCE_LIST_SCORE` |
+| 所有命中都歧義 | 0.45 | `REFERENCE_LIST_AMBIGUOUS_SCORE` |
+
+**歧義**＝任一方的 key 在**同一份名單**裡對到不只一筆 entry。實例：ATT&CK 的 `thrip` 同時是 G0030
+Lotus Blossom 的別名與 G0076 Thrip 的名稱，所以名為 `Thrip` 的 Entity 到底是哪一個無法由名單判定。
+
+- 0.80 高於 `alias`（0.55）：人工整理的名單比「共用一段別名文字」強。但刻意低於預設 `auto_confirm_score`（0.95）。
+- 0.45 低於預設 `llm_review_score`（0.70）：只能當弱證據，照樣寫成 Pending 讓人審。
+- 多份名單都命中同一對時取最高分、**不累加**（同一份知識被兩份名單收錄，不算獨立證據）。
+- 分數看**全部**命中，不是 evidence 截斷後的前 8 筆。
+- 分數是常數、不是設定。`scores_stay_below_auto_approval_thresholds` 這支測試釘住上面兩個不等式
+  （測試用字面量 0.95／0.70，因為 resolver 不依賴 core-config）。
+
+名單候選與自動核准的關係見 `docs/developer/auto-approval.md`：擋下它的是 `eligible_methods` 白名單，不是分數。
+
+### evidence（`resolution-evidence/v1`）
+
+```json
+{
+  "schema": "resolution-evidence/v1",
+  "method": "reference_list",
+  "stage": "reference_list",
+  "egress": "none",
+  "key_normalizer": "name-lexicon-key/1+opencc-t2s/ferrous-opencc-0.4.0",
+  "ambiguous": false,
+  "truncated": false,
+  "hits": [{
+    "list": "mitre-attack-enterprise",
+    "list_version": "20.1",
+    "list_version_id": "<uuid>",
+    "entry_external_id": "G0007",
+    "entry_canonical_name": "APT28",
+    "entry_entity_type": "threat_actor",
+    "ambiguous": false,
+    "entity_a": {"matched_alias": "APT28", "key": "apt28", "entries_for_key": ["G0007"]},
+    "entity_b": {"matched_alias": "Fancy Bear", "key": "fancybear", "entries_for_key": ["G0007"]}
+  }]
+}
+```
+
+- `entity_a`／`entity_b` 對齊排序後的 a／b（id 小的是 a），**不是**「呼叫方／對象」。resolve 會從兩邊各跑一次，
+  upsert 會刷新 evidence；依呼叫方向組的話內容會來回翻。
+- `matched_alias` 是 **Entity 這邊**命中的名稱原文（本名或別名），不是名單上的寫法。
+- `entries_for_key`：這個 key 在同一份名單對到的全部 entry（external id，升序）。超過一筆就是歧義；
+  歧義的例子裡 `Thrip` 那一側是 `["G0030","G0076"]`。
+- 頂層 `ambiguous` = 所有命中都歧義（等同分數是 0.45）；`hits[].ambiguous` 是單筆。
+- `hits` 依（名單名稱, external id）排序，最多 8 筆；超過就截斷並設 `truncated`。
+- `truncated` 是**整次呼叫**的旗標：任何一個上限生效，這次呼叫組出的每筆候選都帶 `true`。
+- 不放時間戳記，也不複製授權顯名全文；審核者要看授權走 `GET /api/v1/reference-lists`。
+
+### 每次 resolve 的上限
+
+全部循序 await，沒有 spawn，沒有新的並行度。上限在 `ReferenceListConfig`
+（設定檔 `[resolver.reference_list]`，core-api 與 stix-worker 讀同一段）：
+
+| 欄位 | 預設 | 意義 |
+|---|---|---|
+| `enabled` | `true` | `false` = 不查名單、不產生候選、不登錄指標 |
+| `entity_types` | `organization`、`threat_actor`、`person` | 只有這些型別會查名單。其他型別（例如數量最多的 vulnerability、domain）直接跳過，不多打查詢 |
+| `max_keys_per_entity` | 8 | 每個 Entity 最多用幾個 key（名稱 1 個＋別名）。小於 1 視為 1 |
+| `max_entries_per_key` | 10 | 每個 key 最多取幾筆 entry。執行時夾在 1..=100。拿滿就當作可能還有、標截斷 |
+| `max_entries_total` | 16 | 每個 Entity 最多保留幾筆不同的 entry。小於 1 視為 1 |
+| `max_name_lookups` | 64 | 每次呼叫最多幾次 `find_entity_by_normalized_name` |
+| `max_candidates` | 32 | 每次呼叫最多考慮幾個對象 Entity（依 id 升序取前幾個，截斷結果可重現） |
+
+對象那一側的名單查詢沒有獨立的設定，上界是 `max_candidates × max_keys_per_entity`（同一個 key 有快取）。
+實際打了幾次查詢看 `name_lookups`、`list_lookups` 兩個指標。
+
+`entity_types` 用 `EntityType` 的 snake_case 名稱，前後空白會去掉、**大小寫不折疊**（`ThreatActor` 會被拒）。
+`assemble_reference_list_config` 的行為：
+
+| 設定 | 行為 |
+|---|---|
+| 含不認識的型別 | `error!`，回傳的設定 `enabled = false`、`entity_types` 清空（**強制停用**）；服務照常啟動。選停用而不是略過那一個：打錯字的型別會永遠不查名單而且沒有任何訊息 |
+| `enabled = true` 但清單是空的 | `warn!`（等同永遠不查），仍是 `enabled = true` |
+| 任何情況 | 最後用 `info!` 記下這個方法是啟用還是停用，讓「沒產生候選」和「被關掉」分得開 |
+
+### 降級
+
+`check_reference_list` 遇到 storage 錯誤（名單 store 或 canonical 查詢）一律回 `Err`。`resolve_entity` 收到後
+**不往上傳**：記 warn（帶 `entity_id`、`entity_type`、原始錯誤）、`osint_resolver_reference_list_errors_total` 加 1、
+這次不產生名單候選，其他方法已組好的候選照常寫入與回傳。它是鏈上唯一會降級的方法——名單是輔助證據，
+不該讓其他方法的候選一起丟掉。
+
+代價：`POST /entities/{id}/resolve` 照樣回 200，呼叫端從回應看不出名單段降級了，只能看指標與 log。
+沒有改回傳型別，是為了維持 HTTP 契約。
+
+### 名單版本過時（`key_normalizer`）
+
+名單版本列記著匯入當時算 key 的規則版本。它不等於目前的 `name_lexicon::KEY_NORMALIZER_VERSION` 時：
+
+- **查詢時**：該筆命中丟掉，計 `stale_skipped`，記 debug。fail-closed 的理由：舊規則算的 key 可能誤中也可能漏中，
+  兩種都不該當證據。此時 `entry_hits`、`candidates` 是 0，`errors_total` 不動。
+- 查詢時只看得到「命中了」的過時列；**「該中卻沒中」是靜默的**。所以另有兩處：
+  - 啟動時 `warn_stale_reference_lists`：有 active 版本而且過時的名單各記一筆 warn。查詢失敗只記 warn、不擋啟動。
+  - `GET /api/v1/reference-lists` 每份名單的 `key_normalizer_current`。沒有 active 版本時也是 `false`
+    （這個值回答的是「這份名單現在能不能拿來配對」）；要分辨看 `active_version` 是不是 `null`。
+- **已知缺口**：同一個檔案重新匯入會回 `unchanged`，key 不會重算（`docs/KNOWN_GAPS.md` §35）。
+  處理步驟見 `docs/operations/OPERATIONS.md`「名單比對（`reference_list` 方法）」。
+
+### 指標
+
+12 個，全部以 `osint_resolver_reference_list_` 開頭、`_total` 結尾；名稱清單取自
+`resolver::reference_list_metric_names()`，錯誤計數是 `resolver::METRIC_REFERENCE_LIST_ERRORS`。
+逐項意義見 `docs/developer/observability.md`。兩個容易讀錯的地方：
+
+- `with_reference_lists` 在啟用且有給 registry 時先把 12 個全部登錄成 0。`/metrics` **沒有**這組名稱＝沒接上或停用；
+  有而且 `runs_total` 是 0＝接上了但還沒有任何 Entity 真的查過名單。
+- `candidates_total` 數的是**組出的候選**，含刷新既有列，不是新寫入的列數。同一對從兩邊各 resolve 一次會是 2，
+  候選表只有 1 列；第二次的 HTTP 回應也不含這筆（回應只含新寫入的）。
+
+`stat_counters` 用解構取 `ReferenceListStats` 的欄位：新增欄位時會編譯失敗，強迫決定要不要出指標。
+
+### 組裝與測試裡怎麼接上
+
+```rust
+ResolverService::new(store, embedder).with_reference_lists(
+    resolver::ReferenceListWiring { store: lists, config },   // lists: Arc<dyn ReferenceListStore + Send + Sync>
+    Some(metrics.clone()),
+)
+```
+
+- `resolver::SharedReferenceListStore` 與 `core_api::SharedReferenceLists` 是同一個型別，可共用一份 handle；
+  core-api 的名單 API 與 resolver 就是共用同一份。
+- `config` 在生產組裝來自 `resolver::assemble_reference_list_config(&ReferenceListSettings { .. }, "<元件名>")`。
+  resolver 不依賴 `core-config`，所以 core-api 與 stix-worker 各有幾行把設定段抄成 `ReferenceListSettings`；
+  檢查與 log 只有 `assemble_reference_list_config` 這一份。
+- `config.enabled = false` 時 `with_reference_lists` **不接**，等同沒呼叫（也不登錄指標）。
+  `reference_list_enabled()` 可斷言有沒有接上。
+- stix-worker：`StixWorkerOptions { reference_lists: Some(ReferenceListWiring { .. }), .. }`，`None` 就不注入；
+  指標記在傳給 `StixWorker::new` 的那份 registry（也是它 health server `/metrics` 輸出的那份）。
+- 啟動時要先呼叫 `name_lexicon::init()` 並處理錯誤：t2s 表在第一次算 key 時載入，載入失敗 `normalize_key` 會 **panic**。
+  core-api 與 stix-worker 的 `main.rs` 都有這一行（失敗即中止啟動）。
+- 單元測試：名單用 `storage_core::mock::MockReferenceListStore`（經 `import_version` 種資料），canonical 用
+  `crates/resolver/src/test_support.rs` 的 `MemoryStore`；直接給
+  `ReferenceListConfig { enabled: false, ..Default::default() }` 或不呼叫 `with_reference_lists` 就是關閉。
+  同檔有 `FailingLists`（名單 store 全回錯）與 `LogCapture`（擷取 log 的最小 subscriber）。
+- 整合測試：core-api 用 `resources_api_e2e.rs` 的 `build_api_with_reference_list`；stix-worker 的 `worker_with`
+  多一個 `reference_lists` 參數。
+
+### 已知限制
+
+- **召回缺口（推論、未量；ADR-018 Q-c1）**：找另一個 Entity 只能用名單別名**原文**查。兩個 Entity 的名稱都不是
+  名單別名原文寫法時找不到（例：`APT-28` 對 `Fancy-Bear`）。只要其中一邊的名稱等於某個別名原文的寫法，
+  從另一邊出發就找得到。`docs/KNOWN_GAPS.md` §36。
+- **只有繁轉簡**：`fold_for_scan` 沒有簡轉繁。繁體名單別名找得到簡體命名的 Entity
+  （測試 `traditional_alias_finds_simplified_entity_via_fold_for_scan`）；名單別名是簡體、Entity 名稱是繁體時，
+  從簡體那一邊出發沒有對應的查詢寫法。§37。
+- **嚴格同型別**：被建成 `organization` 的 `Lazarus Group` 不會命中 ATT&CK 的 `threat_actor` 條目。沒有型別相容表。§38。
+- **防呆檢查的前提只在樣本上成立**：`lookup_names_keep_the_alias_key` 用 11 個樣本驗「別名原文的兩種查詢寫法，
+  算出的 key 都等於別名自己的 key」。這是樣本上的實測，不是對所有字串的證明（`fold_for_scan` 與 `normalize_key`
+  的 t2s 粒度不同）。不成立時的行為是丟掉該筆並計 `guard_rejected`——少配、不誤配。
+- **開發 DB 目前沒有東西可配**：規劃時實測未合併的 `threat_actor`、`person` 是 0 筆，`organization` 232 筆
+  幾乎都是網域。預期候選 0 筆；有沒有東西可篩是 ADR-018 M-d 的評估題。
+- 整合測試驗到的是兩個 `main.rs` 呼叫的函式與 `StixWorker::new` 這一層，不含 `main.rs` 本身。`main.rs` 的啟動路徑
+  已於 2026-12-09 在開發堆疊實際啟動驗證（ADR-018「M-c 驗收」）；`name_lexicon::init()` 失敗即中止那個分支沒有
+  被觸發過，仍未驗證。
+
 ## `exact_identifier` 衝突 helper
 
 ```text
@@ -429,6 +638,10 @@ helper 再 `upsert_resolution_candidate`。這**不是** `ResolverService::resol
   讓 semantic 回空，不干擾 normalized_name／alias 斷言。`graph_context` 已不在
   這條呼叫鏈上。`GraphContextResolver` 與 `resolve_semantic_similarity` 各自有
   獨立測試（菱形圖命中、entity 不存在、空鄰居／unsupported embedder）。
+
+`reference_list` 另有真實 PostgreSQL 的整合測試（一次性 `TestDatabase`）：
+`core-api/tests/resources_api_e2e.rs` 的四支 `reference_list_*` 與 `stix-worker/tests/e2e.rs` 的
+`import_with_reference_list_wired_produces_reference_list_candidate`。量到的數字見 ADR-018「M-c 測試」。
 
 未覆蓋：對真實 Docker Postgres 跑一次 end-to-end 的 Relationship-based `check_domain`。
 那要等 Phase 1h 接上事件之後，用 entity-worker 抽出的真實 Entity 再補。

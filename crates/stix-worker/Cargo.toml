@@ -21,6 +21,8 @@ core-jobs = { workspace = true }
 core-model = { workspace = true }
 core-observability = { workspace = true }
 entity-worker = { path = "../entity-worker" }
+# resolver 的名單方法（ADR-018 M-c）算 key 要 t2s 表；main.rs 啟動時先 init，載入失敗就不要起來。
+name-lexicon = { workspace = true }
 resolver = { workspace = true }
 serde_json = { workspace = true }
 storage-core = { workspace = true }

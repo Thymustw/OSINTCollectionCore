@@ -423,6 +423,8 @@ fn build_worker(stack: &Stack) -> TestWorker {
                 priority: ai_gateway::Priority::P3,
                 eligible_methods: core_config::AutoApprovalSection::default().eligible_methods,
             },
+            // 這裡驗匯入匯出，不驗名單方法：不注入。
+            reference_lists: None,
         },
     )
 }

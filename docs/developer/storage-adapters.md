@@ -767,6 +767,18 @@ postgres 在 `TestDatabase` 裡跑（`postgres_chunk_entity_store_contract`、
 PG／SQLite 實作在各 adapter 的 `src/reference_list.rs`；mock 是 `storage_core::mock::MockReferenceListStore`。
 三者跑同一套 `conformance::assert_reference_list_store`。
 
+**消費端**（2026-12-09）：
+
+| 消費者 | 用到的方法 | 說明 |
+|---|---|---|
+| core-api 名單 API（M-b） | `import_version`、`activate_version`、`list_reference_lists` | 匯入、回退、列表 |
+| resolver 的 `reference_list` 方法（M-c） | `find_entries_by_normalized_key`（配對）、`list_reference_lists`（啟動時的過時檢查） | 經 `Arc<dyn ReferenceListStore + Send + Sync>`（`resolver::SharedReferenceListStore`）注入，綁 capability、不綁後端。core-api 的名單 API 與 resolver 共用同一份 handle；stix-worker 自己建一份。見 `docs/developer/resolver.md`「`reference_list`」 |
+
+M-c **沒有**為 resolver 新增 storage 方法或 migration（ADR-018 Q-c1）。resolver 從 `find_entries_by_normalized_key` 回傳的
+`ReferenceMatch` 讀三樣東西：`version.key_normalizer`（過時就丟掉該命中）、`entry`（型別與 external id）、
+該 entry 的全部別名**原文**（拿去找另一個 Entity）。匯入去重時同 entry 內 key 相同的別名只保留第一個原文，
+這直接影響 resolver 找得到誰（`docs/KNOWN_GAPS.md` §36）。
+
 owner 裁決 Q1 (a)：名單存在獨立參考表、**不**寫進 `entity_aliases`、**沒有任何 FK 指向 `entities`**——
 `entity_aliases.entity_id` 有 FK，寫進去等於先為每一筆名單建一個沒有任何證據的實體。
 

@@ -205,6 +205,32 @@ AI 輔助自動合併設定（預設完全關閉）：
 | `timeout_secs` | `30` | 單次 LLM 呼叫逾時秒數 |
 | `max_concurrent` | `24` | 最大同時進行中的 LLM 請求數（bounded semaphore） |
 
+### `[resolver.reference_list]`
+
+比對實體時要不要查[外部參考名單](../usage/reference-lists.md)，以及每次最多查多少。osint-api 與 osint-stix-worker
+讀同一段，改了之後兩個服務都要重啟。這一段跟名單**匯入**的上限（`[reference_lists]`）是兩回事。
+
+| 鍵 | 預設值 | 說明 |
+|---|---|---|
+| `enabled` | `true` | 是否用名單產生待審候選。`false` 時完全不查名單；已經產生的候選不會被刪除 |
+| `entity_types` | `["organization", "threat_actor", "person"]` | 只有這些類型的實體會查名單。名稱見[實體類型](entity-types.md)，大小寫要完全一致 |
+| `max_keys_per_entity` | `8` | 每個實體最多用幾個名稱去查（本名 1 個加上別名） |
+| `max_entries_per_key` | `10` | 每個名稱最多取幾筆名單條目。實際生效範圍是 1 到 100 |
+| `max_entries_total` | `16` | 每個實體最多保留幾筆不同的名單條目 |
+| `max_name_lookups` | `64` | 每次比對最多做幾次「用名單上的別名找另一個實體」的查詢 |
+| `max_candidates` | `32` | 每次比對最多考慮幾個對象實體 |
+
+五個 `max_*` 都是「比對一個實體一次」的上限，用來限制單次比對的查詢量。任何一個生效時，該次產生的候選會標示
+`truncated: true`，表示可能還有沒列出的配對。
+
+預設啟用，因為名單比對只在系統內部查詢、只產生待審候選，而且預設不在 `[auto_approval]` 的 `eligible_methods` 內，
+不會自動合併。
+
+!!! warning "類型名稱打錯會停用整個名單比對"
+    `entity_types` 裡只要有一個系統不認得的名稱，名單比對會**整個停用**（不是只略過那一個），並在啟動時記錄錯誤；
+    服務本身照常啟動，其他比對方法不受影響。這樣設計是為了避免打錯字的類型靜靜地永遠不被比對。
+    清單留空則等同永遠不查，啟動時會記警告。
+
 ---
 
 ### `[retention.jobs]`

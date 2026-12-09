@@ -19,7 +19,7 @@ use core_jobs::{JobRetention, JobService};
 use core_observability::{MetricsRegistry, init_tracing};
 use core_security::{AuditEntry, AuditLog, JwtService};
 use merge::MergeService;
-use resolver::{GraphContextResolver, ResolverService};
+use resolver::{GraphContextResolver, ReferenceListWiring, ResolverService};
 use storage_core::conformance::{
     assert_opensearch_identity, load_workspace_dotenv, verify_not_opencti_search,
 };
@@ -141,10 +141,25 @@ async fn run() -> Result<(), String> {
     // MockEmbeddingProvider::unsupported() 讓 semantic_similarity 誠實回空，
     // 不是假裝已接上。graph_context 不在 ResolverService 上，見下方
     // 獨立的 graph_resolver。
-    let resolver = Some(Arc::new(ResolverService::new(
-        store.clone(),
-        MockEmbeddingProvider::unsupported(),
-    )));
+    // 名單 store：API（/reference-lists）與 resolver 的 reference_list 方法共用同一份 handle。
+    let reference_lists: core_api::SharedReferenceLists = Arc::new(store.clone());
+    // ADR-018 M-c：設定有誤（不認識的型別）→ 函式內記 error 並強制停用，不擋啟動。
+    let reference_list_config = resolver::assemble_reference_list_config(
+        &reference_list_settings(&cfg.resolver.reference_list),
+        "core-api",
+    );
+    // active 版本的 key 規則過時 → warn。查詢失敗也只記 warn（函式內處理），不擋啟動。
+    resolver::warn_stale_reference_lists(&*reference_lists, "core-api").await;
+    let resolver = Some(Arc::new(
+        ResolverService::new(store.clone(), MockEmbeddingProvider::unsupported())
+            .with_reference_lists(
+                ReferenceListWiring {
+                    store: reference_lists.clone(),
+                    config: reference_list_config,
+                },
+                Some(metrics.clone()),
+            ),
+    ));
     let auto_approval = Some(Arc::new(assemble_auto_approval(
         store.clone(),
         producer.clone(),
@@ -370,7 +385,7 @@ async fn run() -> Result<(), String> {
         graph_projection,
         chunks,
         cooccurrence,
-        reference_lists: Some(Arc::new(store.clone()) as core_api::SharedReferenceLists),
+        reference_lists: Some(reference_lists),
         reference_lists_config: cfg.reference_lists.clone(),
         import,
         search,
@@ -622,6 +637,22 @@ fn queue_bindings(cfg: &AppConfig) -> Vec<QueueBinding> {
 
 /// 從 `[auto_approval]` 組 [`AutoApprovalState`]。
 ///
+/// `[resolver.reference_list]` → resolver 的原始設定。只是抄欄位：resolver 不依賴 `core-config`，
+/// 檢查與 log 都在 `resolver::assemble_reference_list_config`（stix-worker 走同一支）。
+fn reference_list_settings(
+    section: &core_config::ResolverReferenceListSection,
+) -> resolver::ReferenceListSettings {
+    resolver::ReferenceListSettings {
+        enabled: section.enabled,
+        entity_types: section.entity_types.clone(),
+        max_keys_per_entity: section.max_keys_per_entity,
+        max_entries_per_key: section.max_entries_per_key,
+        max_entries_total: section.max_entries_total,
+        max_name_lookups: section.max_name_lookups,
+        max_candidates: section.max_candidates,
+    }
+}
+
 /// 門檻不自洽時強制停用（`core-config` 沒有 `tracing`，警告只能在這裡發）。
 /// 不論 `enabled` 是不是 true 都會組出 evaluator：關閉路徑是
 /// [`resolver::AutoApprovalEvaluator::evaluate_pair`] 立刻回 `Disabled`，

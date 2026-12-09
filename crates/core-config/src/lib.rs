@@ -64,6 +64,9 @@ pub struct AppConfig {
     /// 參考名單匯入（ADR-018 M-b）。
     #[serde(default)]
     pub reference_lists: ReferenceListsSection,
+    /// resolver 的方法設定（ADR-018 M-c）。core-api 與 stix-worker 讀同一段。
+    #[serde(default)]
+    pub resolver: ResolverSection,
     /// 資料保留期限。形狀預留給其他表（failed_events／audit_log），目前只實作 jobs。
     #[serde(default)]
     pub retention: RetentionSection,
@@ -884,6 +887,94 @@ impl Default for ReferenceListsSection {
         Self {
             // ATT&CK enterprise 解析後約幾百 KB；Wikidata 子集數萬筆約數十 MB。推測值，未實測。
             max_import_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// `[resolver]`：resolution method 的設定。目前只有名單方法一段。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResolverSection {
+    #[serde(default)]
+    pub reference_list: ResolverReferenceListSection,
+}
+
+/// `[resolver.reference_list]`：本機參考名單 resolution method（ADR-018 M-c）。
+///
+/// 跟 `[reference_lists]`（名單**匯入**的上限）是兩回事：這一段管「resolve 時要不要查名單、
+/// 每次最多查多少」。core-api 與 stix-worker 讀同一段。
+///
+/// 預設**啟用**：只查本機、只產生 Pending 候選、預設不在自動核准白名單內。
+/// 每個欄位都有 `#[serde(default)]`，舊設定檔沒有這一段（或只寫一部分）也能載入。
+///
+/// 檢查在組裝端（`resolver::assemble_reference_list_config`）：這個 crate 不依賴
+/// `core-model`，所以 `entity_types` 存字串、不在 `load_from` 驗名稱。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolverReferenceListSection {
+    /// 主開關。`false` = resolve 不查名單、不產生 `reference_list` 候選。
+    #[serde(default = "default_reference_list_enabled")]
+    pub enabled: bool,
+    /// 只有這些型別的 Entity 會查名單（`EntityType` 的 snake_case 名稱）。
+    /// 含不認識的名稱 → 組裝端記 error 並**強制停用**這個方法（服務照常啟動）。
+    #[serde(default = "default_reference_list_entity_types")]
+    pub entity_types: Vec<String>,
+    /// 每個 Entity 最多用幾個 key（名稱 1 個＋別名）。
+    #[serde(default = "default_reference_list_max_keys_per_entity")]
+    pub max_keys_per_entity: usize,
+    /// 每個 key 最多取幾筆名單 entry。執行時夾在 1..=100。
+    #[serde(default = "default_reference_list_max_entries_per_key")]
+    pub max_entries_per_key: u32,
+    /// 每個 Entity 最多保留幾筆不同的 entry。
+    #[serde(default = "default_reference_list_max_entries_total")]
+    pub max_entries_total: usize,
+    /// 每次 resolve 最多做幾次「用名單別名找 Entity」的查詢。
+    #[serde(default = "default_reference_list_max_name_lookups")]
+    pub max_name_lookups: usize,
+    /// 每次 resolve 最多考慮幾個對象 Entity。
+    #[serde(default = "default_reference_list_max_candidates")]
+    pub max_candidates: usize,
+}
+
+fn default_reference_list_enabled() -> bool {
+    true
+}
+
+fn default_reference_list_entity_types() -> Vec<String> {
+    ["organization", "threat_actor", "person"]
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn default_reference_list_max_keys_per_entity() -> usize {
+    8
+}
+
+fn default_reference_list_max_entries_per_key() -> u32 {
+    10
+}
+
+fn default_reference_list_max_entries_total() -> usize {
+    16
+}
+
+fn default_reference_list_max_name_lookups() -> usize {
+    64
+}
+
+fn default_reference_list_max_candidates() -> usize {
+    32
+}
+
+impl Default for ResolverReferenceListSection {
+    fn default() -> Self {
+        Self {
+            enabled: default_reference_list_enabled(),
+            entity_types: default_reference_list_entity_types(),
+            max_keys_per_entity: default_reference_list_max_keys_per_entity(),
+            max_entries_per_key: default_reference_list_max_entries_per_key(),
+            max_entries_total: default_reference_list_max_entries_total(),
+            max_name_lookups: default_reference_list_max_name_lookups(),
+            max_candidates: default_reference_list_max_candidates(),
         }
     }
 }
@@ -1987,6 +2078,21 @@ mod tests {
                 "{m} 預設不該在白名單"
             );
         }
+        // ADR-018 M-c：default.toml 的 [resolver.reference_list] 與程式預設一致。
+        assert_eq!(
+            cfg.resolver.reference_list,
+            ResolverReferenceListSection::default()
+        );
+        assert!(cfg.resolver.reference_list.enabled);
+        assert_eq!(
+            cfg.resolver.reference_list.entity_types,
+            ["organization", "threat_actor", "person"]
+        );
+        assert_eq!(cfg.resolver.reference_list.max_keys_per_entity, 8);
+        assert_eq!(cfg.resolver.reference_list.max_entries_per_key, 10);
+        assert_eq!(cfg.resolver.reference_list.max_entries_total, 16);
+        assert_eq!(cfg.resolver.reference_list.max_name_lookups, 64);
+        assert_eq!(cfg.resolver.reference_list.max_candidates, 32);
         assert!(!cfg.auto_approval.llm.enabled);
         assert_eq!(
             cfg.auto_approval.llm.base_url,
@@ -2497,6 +2603,36 @@ mod tests {
         assert_eq!(
             section.dedup_cache_ttl(),
             std::time::Duration::from_secs(900)
+        );
+    }
+
+    #[test]
+    fn missing_or_partial_resolver_section_uses_defaults() {
+        // 舊設定檔沒有 [resolver] 時必須照樣載入，而且拿到程式預設。
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_osint_overrides();
+        let cfg = AppConfig::load_from(Some(&workspace_default()), None).unwrap();
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        assert!(
+            value.as_object_mut().unwrap().remove("resolver").is_some(),
+            "序列化結果應該有 resolver 這一段，否則下面等於沒測"
+        );
+        let parsed: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.resolver, ResolverSection::default());
+
+        // 只寫 [resolver]、不寫 reference_list。
+        let empty: ResolverSection = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, ResolverSection::default());
+
+        // 只寫一部分欄位：其餘用預設。
+        let partial: ResolverReferenceListSection =
+            serde_json::from_str(r#"{"enabled":false,"max_candidates":5}"#).unwrap();
+        assert!(!partial.enabled);
+        assert_eq!(partial.max_candidates, 5);
+        assert_eq!(partial.max_name_lookups, 64);
+        assert_eq!(
+            partial.entity_types,
+            ["organization", "threat_actor", "person"]
         );
     }
 

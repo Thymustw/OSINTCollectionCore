@@ -124,7 +124,8 @@ LLM 預期回傳以下格式的 JSON：
 預設值：`exact_identifier`、`normalized_name`、`alias`、`domain`、`url`、`account_handle`、
 `email`、`external_id`、`semantic_similarity`、`graph_context`——也就是 ADR-018 之前全部
 既有方法，維持既有行為不變。其中現況真的會寫候選的是 `exact_identifier`（entity-worker）、
-`normalized_name`／`alias`／`domain`／`account_handle`（resolve_entity）；`semantic_similarity`
+`normalized_name`／`alias`／`domain`／`account_handle`（resolve_entity；M-c 起 resolve_entity 另會寫
+`reference_list` 候選，但它不在白名單內）；`semantic_similarity`
 在 API 組裝的是 unsupported embedder（回空）；`graph_context` 走獨立 endpoint，不進
 自動核准評估（ADR-012 Decision 11）；`url`／`email`／`external_id` 沒有產生者。
 
@@ -139,6 +140,26 @@ ADR-018 的 `reference_list`／`external_decision`／`local_llm_review` 預設**
 | 空清單 | `warn!`：自動核准永遠不會觸發 |
 
 `enabled = false` 時不做這個檢查（不讀的設定不報錯）。
+
+#### `reference_list` 候選為什麼仍是 Pending（ADR-018 M-c，2026-12-09 實測）
+
+M-c 起 `resolve_entity` 會產生 `reference_list` 候選（分數 0.80，歧義時 0.45）。`auto_approval.enabled = true` 時
+它仍是 Pending，**擋下它的是白名單，不是分數**。整合測試
+`reference_list_candidate_stays_pending_under_auto_approval`（真實 PostgreSQL、走 HTTP）跑三種組裝：
+
+| 組裝 | 結果 |
+|---|---|
+| 預設白名單、預設門檻（0.95／0.70） | Pending；兩個實體都沒合併；稽核的 `auto_merged_pairs` = 0 |
+| 預設白名單、`auto_confirm_score` 與 `llm_review_score` 都降到 0.50 | **仍是 Pending**——0.80 在分數上已夠格，照樣不合併 |
+| 對照組：白名單加入 `reference_list`、門檻同為 0.50 | 自動合併（候選 `auto_confirmed`） |
+
+沒有對照組的話，前兩組在「自動核准根本沒在跑」時也會通過。
+
+所以不要用「0.80 低於 0.95」來理解名單候選的安全性：分數低於預設門檻是第二道，白名單才是第一道。
+把 `reference_list` 加進白名單之後，只要 `auto_confirm_score` ≤ 0.80 就會**不經 LLM**直接合併；
+維持預設 0.95 時，0.80 落在 `[llm_review_score, auto_confirm_score)`，照上方「三段信心判斷」會送 LLM 複核
+（這個組合**沒有測試直接驗過**，是由流程推得）。加入白名單等於讓名單投毒可以觸發自動合併，
+見 `docs/security/SECURITY_THREAT_MODEL.md`「外部參考名單投毒／竄改」。
 
 ### `[auto_approval.llm]`
 
@@ -374,7 +395,8 @@ curl -s -X POST http://127.0.0.1:18080/api/v1/merge-history/<id>/undo \
 ## 已知限制
 
 1. **只有 `exact_identifier` 能觸發高信心路徑（預設門檻 0.95）。**
-   `resolve_entity` 自己掃描的五個方法分數上限是 0.55（`alias`）。
+   `resolve_entity` 自己掃描、**而且在預設白名單內**的五個方法分數上限是 0.55（`alias`）。
+   （M-c 的 `reference_list` 分數是 0.80，但預設不在白名單內，不參與評估。）
    `exact_identifier` 不在 `resolve_entity` 的掃描鏈裡——它是寫入衝突副產品，
    由 entity-worker 在 `put_entity_identifier` 撞到 UNIQUE 時寫入。
    因此 `resolve_entity` 呼叫之後，handler 會額外撈這個 Entity 全部 Pending 候選
@@ -407,7 +429,7 @@ curl -s -X POST http://127.0.0.1:18080/api/v1/merge-history/<id>/undo \
 
 - `docs/adr/ADR-012-ai-assisted-auto-approval.md`（設計決策、例外理由、完整風險評估）
 - `docs/developer/merge.md`（`execute_merge`／`undo_merge` 的完整說明）
-- `docs/developer/resolver.md`（五個掃描方法、`exact_identifier` 衝突 helper）
+- `docs/developer/resolver.md`（五個掃描方法、`reference_list`、`exact_identifier` 衝突 helper）
 - `docs/developer/schema-v0.2.md`（migration 0012、`auto_approval_audit` 欄位）
 - `docs/developer/storage-adapters.md`（`update_pending_resolution_candidates_for_pair`、`upsert_resolution_candidate`）
 - `docs/adr/ADR-018-multi-stage-entity-resolution.md`（Q7：`eligible_methods` 白名單）

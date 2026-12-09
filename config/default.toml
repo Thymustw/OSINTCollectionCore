@@ -262,6 +262,32 @@ max_columns = 512
 [reference_lists]
 max_import_bytes = 67108864
 
+# resolver 的 reference_list 方法（ADR-018 M-c）：兩個「同型別」的 Entity 在同一份本機參考名單裡
+# 對到同一筆 entry，就產生一筆 Pending 候選（一般 0.80；名稱在名單內有歧義時 0.45）。
+# 跟上面的 [reference_lists]（名單「匯入」上限）是兩回事。core-api 與 stix-worker 讀同一段。
+#
+# 預設啟用：只查本機、不外連、只產生 Pending，且預設不在 [auto_approval] eligible_methods 內。
+# 啟動時會用 info 記下這個方法是啟用還是停用。
+#
+# 查名單出錯時這個方法會降級：記 warn、osint_resolver_reference_list_errors_total 加 1，
+# 其他 resolution method 的候選照常產生。
+#
+# /metrics 上的 osint_resolver_reference_list_*_total：
+#   完全沒有這組名稱 → 這個方法沒接上或被停用；
+#   有而且 runs_total 是 0 → 啟用了，但還沒有任何 Entity 真的查過名單。
+[resolver.reference_list]
+enabled = true
+# 只有這些型別的 Entity 會查名單（EntityType 的 snake_case；大小寫要完全一致）。
+# 寫了不認識的名稱 → 啟動時記 error 並「強制停用」這個方法（服務照常啟動，不會只略過那一個）。
+entity_types = ["organization", "threat_actor", "person"]
+# 以下都是「每次 resolve 一個 Entity」的上限；任何一個生效，候選的 evidence 會帶 truncated=true，
+# osint_resolver_reference_list_truncated_total 加 1。
+max_keys_per_entity = 8    # 每個 Entity 最多用幾個 key（名稱 1 個＋別名）
+max_entries_per_key = 10   # 每個 key 最多取幾筆名單 entry（執行時夾在 1..=100）
+max_entries_total = 16     # 每個 Entity 最多保留幾筆不同的 entry
+max_name_lookups = 64      # 最多做幾次「用名單別名找 Entity」的查詢
+max_candidates = 32        # 最多考慮幾個對象 Entity
+
 # STIX 2.1 匯入／匯出上限（POST /api/v1/import/stix、POST /api/v1/export/stix）。
 # 跟 [http].request_body_limit_bytes 是兩條獨立界線：一般 API body 維持 1 MiB，
 # STIX bundle 另外給 50 MiB，不放寬其他路由。

@@ -13,8 +13,12 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 core-events = { workspace = true }
 core-model = { workspace = true }
+# 名單方法的指標（ADR-018 M-c 第 2 步）。workspace 內部 crate，沒有新的外部相依。
+core-observability = { workspace = true }
 hex = { workspace = true }
 merge = { workspace = true }
+# 名單方法（ADR-018 M-c）：查名單的 key 必須與匯入端同一支 normalize_key。純函式庫、無 I/O。
+name-lexicon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

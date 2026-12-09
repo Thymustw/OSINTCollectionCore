@@ -42,7 +42,7 @@ pub use content::{content_hash, normalize_content};
 pub use document::Document;
 pub use duplicate::DuplicateGroup;
 pub use embedding::Embedding;
-pub use entity::Entity;
+pub use entity::{Entity, normalize_person_or_org};
 pub use entity_alias::EntityAlias;
 pub use entity_identifier::EntityIdentifier;
 pub use enums::{

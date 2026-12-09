@@ -4,7 +4,7 @@
 //! [`EntityId`] 丟進來，這裡查 canonical store、跑目前已實作的方法、把新產生的
 //! candidate 寫回去。
 //!
-//! # [`ResolverService::resolve_entity`] 聚合五種只需要 Postgres 的掃描方法
+//! # [`ResolverService::resolve_entity`] 聚合只需要 Postgres 的掃描方法
 //!
 //! SPEC_V0.2 §6 列了十種方法。掃描式聚合目前跑：
 //!
@@ -13,6 +13,12 @@
 //! * [`check_domain`]（兩個 Entity 都連到同一個衍生 Domain Entity）
 //! * [`check_semantic_similarity`]（同 type embedding cosine）
 //! * [`check_account_handle`]（同一個 handle 出現在不同平台 namespace）
+//! * [`check_reference_list`]（ADR-018 M-c：兩個同型別 Entity 在本機參考名單裡對到同一筆 entry）
+//!   ——**要注入才跑**：[`ResolverService::with_reference_lists`]。沒注入或
+//!   `[resolver.reference_list] enabled = false` 時是 no-op。它是鏈上唯一會降級的方法：
+//!   查詢出錯只記 warn 與 `osint_resolver_reference_list_errors_total`，不讓整個 resolve 失敗。
+//!   組裝端的設定檢查、指標名稱、名單版本過時檢查在 [`assemble_reference_list_config`]、
+//!   [`reference_list_metric_names`]、[`warn_stale_reference_lists`]，core-api 與 stix-worker 共用。
 //!
 //! [`check_graph_context`] **不**在 `resolve_entity` 裡：它需要 Neo4j，獨立成
 //! [`GraphContextResolver`]（HTTP 入口 `POST /entities/{id}/resolve/graph-context`）。
@@ -48,6 +54,8 @@
 //! [`check_domain`]: crate::identifier_methods::check_domain
 //! [`check_account_handle`]: crate::identifier_methods::check_account_handle
 //! [`check_semantic_similarity`]: crate::semantic::check_semantic_similarity
+//! [`check_reference_list`]: crate::reference_list::check_reference_list
+//! [`ResolverService::with_reference_lists`]: crate::ResolverService::with_reference_lists
 //! [`check_graph_context`]: crate::graph_context::check_graph_context
 //! [`ResolverService::resolve_entity`]: crate::ResolverService::resolve_entity
 //! [`ResolverService::resolve_semantic_similarity`]:
@@ -62,8 +70,12 @@ mod graph_context;
 mod graph_context_resolver;
 mod identifier_methods;
 mod persist;
+mod reference_list;
+mod reference_list_wiring;
 mod semantic;
 mod service;
+#[cfg(test)]
+mod test_support;
 
 pub use ai_quota::RelationalAiBudget;
 pub use auto_approval::{
@@ -76,6 +88,17 @@ pub use graph_context::check_graph_context;
 pub use graph_context_resolver::GraphContextResolver;
 pub use identifier_methods::{check_account_handle, check_alias, check_domain};
 pub use persist::{PersistOutcome, persist_candidate};
+pub use reference_list::{
+    REFERENCE_LIST_AMBIGUOUS_SCORE, REFERENCE_LIST_SCORE, ReferenceListConfig,
+    ReferenceListConfigError, ReferenceListOutcome, ReferenceListStats, check_reference_list,
+    parse_reference_list_entity_types,
+};
+pub use reference_list_wiring::{
+    METRIC_REFERENCE_LIST_ERRORS, ReferenceListSettings, ReferenceListWiring,
+    SharedReferenceListStore, assemble_reference_list_config,
+    reference_list_key_normalizer_current, reference_list_metric_names, stale_reference_lists,
+    warn_stale_reference_lists,
+};
 pub use semantic::check_semantic_similarity;
 pub use service::{
     ALL_ENTITY_TYPES, GRAPH_CONTEXT_THRESHOLD, ResolverService, SEMANTIC_SIMILARITY_THRESHOLD,
