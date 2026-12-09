@@ -6,7 +6,7 @@
 - `storage_core::ReferenceAliasInput`（匯入時算 `normalized_key`，M-b）；
 - resolver 的 `reference_list` 方法用 `normalize_key`、`fold_for_scan` 與 `KEY_NORMALIZER_VERSION`
   （`crates/resolver/src/reference_list.rs`），經 core-api 與 stix-worker 兩個行程執行；
-- `NameScanner`（段落比對）仍**沒有接任何服務**，等 ADR-016 D9 M5。
+- `NameScanner`（段落比對）仍**沒有接任何服務**，等 ADR-016 D9 M5。離線評估用 `examples/scan_tsv.rs` 呼叫它（見「離線掃描工具」）。
 
 ## 兩種正規化，刻意分開
 
@@ -82,6 +82,35 @@ stix-worker 的這一行是 M-c 補的——它從 M-c 起才會算 key。
 
 已知限制（有測試釘住）：非重疊掃描下，最長命中若因字邊界被丟，同一起點較短的 pattern **不會**補回
 （pattern `ab`、`abc`，文字 `abcd` → 兩個都不命中）。對名單比對是保守方向（少報，不誤報）。
+
+### 離線掃描工具 `examples/scan_tsv.rs`
+
+把 `NameScanner` 包成命令列工具，給離線評估用（不接任何服務、不連資料庫）：
+
+```bash
+cargo build -p name-lexicon --example scan_tsv --release
+target/release/examples/scan_tsv <pattern 檔> < 輸入.tsv > 命中.tsv
+```
+
+pattern 檔與輸入都是「識別碼＋tab＋文字」一行一筆，文字裡的換行、tab、反斜線用跳脫表示（格式寫在檔頭註解）。
+每個命中輸出輸入識別碼、pattern 識別碼、原文字元起訖 offset，以及一個旗標：該位置的原文是否與 pattern 原文
+**逐字元完全相同**。這個旗標不改變掃描行為，只用來量「摺疊（大小寫、全半形、繁簡）帶進多少命中」。
+摺疊後相同的多個 pattern，自動機只回報其中一個；工具會把同組的每個 pattern 各輸出一列，呼叫端不必自己補。
+
+### 已知會誤中的情況（2026-12-09 以兩份參考名單對約 1.68 萬個段落實測）
+
+`fold_for_scan` 對 pattern 與文字一律做大小寫、全半形、繁簡摺疊，**沒有逐 pattern 關閉的選項**。對名稱比對的後果：
+
+- **全大寫的短別名會中到普通字。** 名單別名 `CHROMIUM`（某威脅組織的別名）命中 233 次，逐字相同的是 0 次，
+  全部是瀏覽器名稱 `Chromium`；`MOST`（機關英文縮寫）命中 165 次，逐字相同 2 次。字邊界擋得住 `almost`，擋不住 `Most`。
+- **繁體別名會中到簡體寫法。** 這是設計目的，但同名的不同機關因此分不開：某一份機關名錄的別名有 611 次命中
+  是簡體寫法帶進來的。
+- **拉丁別名緊鄰中日韓文字時算有邊界**（字邊界只看拉丁詞字元），所以夾在中文句子裡的英文單字也會命中。
+- **較長的別名會吃掉另一筆條目的較短別名**（LeftmostLongest）：`Emperor Dragonfly` 出現時，`Dragonfly` 不會另外命中。
+- **名單原文以外的寫法掃不到**：別名是 `APT28` 時，文字裡的 `APT 28` 不命中（`fold_for_scan` 不刪空白與標點）。
+
+接進服務（ADR-016 D9 M5）之前，至少要決定前兩項怎麼處理；候選做法（未實作、未評估）是讓 pattern 帶
+「是否允許大小寫摺疊」之類的旗標，或在命中後用上面的逐字相同旗標過濾。
 
 ## 相依
 
